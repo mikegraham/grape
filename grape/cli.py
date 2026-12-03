@@ -1253,8 +1253,8 @@ def _build_parser() -> argparse.ArgumentParser:
         "--cached-only",
         action="store_true",
         default=False,
-        help="skip images with no cached embedding (never loads the model"
-             " to encode images)",
+        help="search only the images already in the cache (--like images"
+             " are still encoded)",
     )
     parser.add_argument(
         "--model",
