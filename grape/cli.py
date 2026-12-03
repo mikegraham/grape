@@ -86,9 +86,11 @@ _HTML_TEMPLATE_TEXT = """
     .result img { cursor: pointer; }
     .result.selected img { outline: 4px solid #2a7ae2; outline-offset: -4px; }
     .pick { margin: 0; }
+    #find { position: fixed; top: 8px; right: 8px; z-index: 1; }
   </style>
 </head>
 <body>
+  <input id="find" type="search" placeholder="Find" hidden>
   <p class="meta">{{ count }} image(s) for {{ keywords }}</p>
   {% for row in rows %}
   <div class="result" data-path="{{ row.path_text }}">
@@ -112,6 +114,22 @@ _HTML_TEMPLATE_TEXT = """
       const paths = [...document.querySelectorAll(".result.selected")]
         .map((r) => r.dataset.path);
       if (window.pywebview) window.pywebview.api.set_selected(paths);
+    });
+
+    // Ctrl+F: the window has no find bar of its own on Linux or macOS.
+    // Enter finds the next match (Shift+Enter the previous), Esc closes.
+    const find = document.getElementById("find");
+    document.addEventListener("keydown", (e) => {
+      if ((e.ctrlKey || e.metaKey) && e.key === "f") {
+        e.preventDefault();
+        find.hidden = false;
+        find.select();
+      } else if (e.key === "Escape") {
+        find.hidden = true;
+      }
+    });
+    find.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") window.find(find.value, false, e.shiftKey, true);
     });
   </script>
 </body>
