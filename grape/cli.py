@@ -1076,6 +1076,8 @@ def _show_in_webview(html_doc: str, verbose: bool = False) -> list[str]:
         # context menu (Copy Image, Save As) -- all backends hardcode the
         # coupling. OPEN_DEVTOOLS_IN_DEBUG=False keeps the inspector hidden.
         webview.settings["OPEN_DEVTOOLS_IN_DEBUG"] = False
+        # Right-click > Save Image As is a download, off by default.
+        webview.settings["ALLOW_DOWNLOADS"] = True
         webview.create_window(
             "grape results",
             url=html_path.as_uri(),
