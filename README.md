@@ -6,11 +6,11 @@ Search your photos by describing what's in them. Like grep, but for images.
 
 ```
 $ grape -R -s -n 5 --keywords dog tests/fixtures
-0.274  tests/fixtures/dog.jpg
-0.261  tests/fixtures/wolves.jpg
-0.208  tests/fixtures/dovetail.jpg
-0.205  tests/fixtures/cat.jpg
-0.203  tests/fixtures/beach.jpg
+0.117  tests/fixtures/dog.jpg
+0.074  tests/fixtures/wolves.jpg
+0.051  tests/fixtures/cat.jpg
+0.024  tests/fixtures/beach.jpg
+0.019  tests/fixtures/blacksmith.jpg
 ```
 
 The same search with `--view`:
@@ -83,6 +83,9 @@ Results are listed best match first.
   grape -R -n 200 --keywords blurry --view ~/Pictures | xargs rm --
   ```
 
+  On Linux, `--view` also needs `pip install pywebview[qt]` or
+  `pywebview[gtk]` ([details](https://pywebview.flowrl.com/guide/installation.html)).
+
 > [!NOTE]
 > When using `--view`, keep `-n` at 500 or less: the window gets slow
 > with too many results.
@@ -104,10 +107,10 @@ Run `grape --help` for every option.
 
 ## Scores
 
-A score says how well a photo matches, on the model's own scale. Good
-matches usually score 0.15-0.35; anything above 0.35 is rare. Scores only
-compare photos within one search: a different model, or different
-keywords, gives different numbers.
+A score says how well a photo matches, on the model's own scale. With
+the default model, good matches usually score 0.1 or more and unrelated
+photos score near 0. Scores only compare photos within one search: a
+different model, or different keywords, gives different numbers.
 
 With `--exclude`, the score is the keyword score minus the exclude score.
 That makes it useful for ranking photos by quality:

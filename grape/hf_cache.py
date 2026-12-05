@@ -19,14 +19,18 @@ WEIGHT_FILENAMES = (
 
 
 def hf_cache_root() -> Path:
-    """Return the huggingface hub cache root directory."""
-    hub_cache = os.environ.get("HUGGINGFACE_HUB_CACHE")
-    if hub_cache:
-        return Path(hub_cache)
-    hf_home = os.environ.get("HF_HOME")
-    if hf_home:
-        return Path(hf_home) / "hub"
-    return Path.home() / ".cache" / "huggingface" / "hub"
+    """Return the huggingface hub cache root directory.
+
+    Mirrors HF_HUB_CACHE in huggingface_hub/constants.py: HF_HUB_CACHE,
+    then HUGGINGFACE_HUB_CACHE, then $HF_HOME/hub, where HF_HOME
+    defaults to $XDG_CACHE_HOME/huggingface (or ~/.cache/huggingface).
+    """
+    xdg_cache = os.environ.get("XDG_CACHE_HOME", os.path.expanduser("~/.cache"))
+    hf_home = os.environ.get("HF_HOME", os.path.join(xdg_cache, "huggingface"))
+    hf_home = os.path.expandvars(os.path.expanduser(hf_home))
+    legacy = os.environ.get("HUGGINGFACE_HUB_CACHE", os.path.join(hf_home, "hub"))
+    hub_cache = os.environ.get("HF_HUB_CACHE", legacy)
+    return Path(os.path.expandvars(os.path.expanduser(hub_cache)))
 
 
 def cached_file_from_repo(repo_id: str, filename: str) -> str | None:

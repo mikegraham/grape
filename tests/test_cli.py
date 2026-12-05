@@ -916,8 +916,7 @@ def hub(tmp_path, monkeypatch):
 
     root = tmp_path / "hub"
     root.mkdir()
-    monkeypatch.setenv("HUGGINGFACE_HUB_CACHE", str(root))
-    monkeypatch.delenv("HF_HOME", raising=False)
+    monkeypatch.setenv("HF_HUB_CACHE", str(root))
     monkeypatch.setattr(
         grape.model, "resolve_model_id",
         lambda *a: pytest.fail("cached run must not resolve via torch"),
@@ -2165,6 +2164,16 @@ def test_cached_only_conflicts_with_no_cache(monkeypatch, capsys):
     with pytest.raises(SystemExit):
         main()
     assert "mutually exclusive" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("top", ["0", "-3"])
+def test_top_must_be_positive(monkeypatch, capsys, top):
+    from grape.cli import main
+
+    monkeypatch.setattr(sys, "argv", ["grape", "-k", "dog", "-n", top, "."])
+    with pytest.raises(SystemExit):
+        main()
+    assert "-n/--top must be at least 1" in capsys.readouterr().err
 
 
 def test_show_in_webview_returns_selection_reported_by_page(monkeypatch):
