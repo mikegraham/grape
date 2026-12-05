@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import argparse
 import faulthandler
-import importlib.util
 import logging
 import os
 import shlex
@@ -1238,20 +1237,15 @@ def _build_parser() -> argparse.ArgumentParser:
         help="NUL after each path instead of newline; paths unquoted"
              " (works with -s/-v like grep -Z, and with --view)",
     )
-    _has_view_deps = (
-        importlib.util.find_spec("webview") is not None
-        and importlib.util.find_spec("jinja2") is not None
+    parser.add_argument(
+        "--view",
+        action="store_true",
+        help="open results in a graphical window"
+             " (HTML grid with thumbnails); click images to select"
+             " them, and their paths are printed when the window"
+             " closes, shell-quoted on one line (NUL-terminated with"
+             " -print0)",
     )
-    if _has_view_deps:
-        parser.add_argument(
-            "--view",
-            action="store_true",
-            help="open results in a graphical window"
-                 " (HTML grid with thumbnails); click images to select"
-                 " them, and their paths are printed when the window"
-                 " closes, shell-quoted on one line (NUL-terminated with"
-                 " -print0)",
-        )
 
     # -- Configuration -------------------------------------------------------
     default_cache = os.path.join(_user_cache_dir(), "embeddings.db")
@@ -1591,7 +1585,7 @@ def main() -> None:
                 scores=args.scores,
                 verbose=args.verbose,
                 print0=args.print0,
-                view=getattr(args, "view", False),
+                view=args.view,
             )
         except GrapeError as e:
             # From the main thread, or an executor worker via .result().
