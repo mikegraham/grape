@@ -237,9 +237,6 @@ class _LazyModel:
                         if model_id is not None:
                             _start_reading_weights(model_id)
                     import grape.model
-                    grape.model.preload_weights(
-                        self.model_name, self._pretrained,
-                    )
                     self._model = grape.model.CLIPModel(
                         model_name=self.model_name,
                         pretrained=self._pretrained,

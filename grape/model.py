@@ -3,7 +3,6 @@
 Public API:
     CLIPModel          -- encode images and text to embeddings
     resolve_model_id   -- stable model identifier without loading weights
-    preload_weights    -- kick off background weight read for fast startup
 
 Uses OpenCLIP (Cherti et al., 2023) for model loading and inference.
 https://arxiv.org/abs/2212.07143
@@ -25,7 +24,7 @@ import struct
 import sys
 import threading
 from collections.abc import Iterator, Sequence
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from typing import Any
@@ -100,17 +99,19 @@ class CLIPModel:
         # the model moves to self.device once built.
         self.device = "cpu"
         self._decode_pool: ThreadPoolExecutor | None = None
+        start_heif_registration()
         needs_transformers = _model_needs_transformers(model_name)
         open_clip = _import_open_clip(use_transformers=needs_transformers)
+        weights = _read_weights_in_background(model_name, pretrained)
         if not quiet:
             print("Loading model...", end=" ", flush=True, file=sys.stderr)
         try:
-            self._init_model(open_clip, model_name, pretrained)
+            self._init_model(open_clip, model_name, pretrained, weights)
         except (ImportError, RuntimeError) as exc:
             if not _requires_transformers(exc):
                 raise
             open_clip = _import_open_clip(use_transformers=True)
-            self._init_model(open_clip, model_name, pretrained)
+            self._init_model(open_clip, model_name, pretrained, weights)
         self._open_clip = open_clip
         size = self.model.visual.preprocess_cfg["size"]
         self._image_size = max(size) if isinstance(size, (tuple, list)) else size
@@ -146,21 +147,21 @@ class CLIPModel:
         open_clip: Any,
         model_name: str,
         pretrained: str,
+        weights: Future[dict] | None,
     ) -> None:
         """Initialize the model and preprocess transform.
 
         Two paths:
 
-        Fast path: if preload_weights() was called earlier and the state
-        dict is ready, use _init_model_fast() which skips ~700ms of
-        tensor allocation via torch.device('meta').
+        Fast path: the weights are being read in the background
+        (_read_weights_in_background); _init_model_fast() builds the model
+        skeleton under torch.device('meta') and assigns them.
 
         Slow path: normal open_clip.create_model_and_transforms().
         """
-        state_dict = _take_preloaded_state_dict(model_name, pretrained)
-        if state_dict is not None:
-            self._init_model_fast(open_clip, model_name, pretrained, state_dict)
-            return
+        if weights is not None:
+            if self._init_model_fast(open_clip, model_name, pretrained, weights):
+                return
 
         cached = _cached_weight_path(model_name, pretrained)
         pretrained_ref = cached or pretrained
@@ -182,15 +183,16 @@ class CLIPModel:
         open_clip: Any,
         model_name: str,
         pretrained: str,
-        state_dict: dict,
-    ) -> None:
-        """Load model using a pre-read state dict.
+        weights: Future[dict],
+    ) -> bool:
+        """Load model using weights read in the background.
 
         Skips open_clip's download/checkpoint logic by constructing the
-        model with load_weights=False and assigning the pre-loaded tensors.
+        model with load_weights=False and assigning the pre-read tensors.
+        Returns False if the read or load failed.
         """
-        _init_from_state_dict(
-            self, open_clip, model_name, pretrained, state_dict,
+        return _init_from_state_dict(
+            self, open_clip, model_name, pretrained, weights,
         )
 
     def model_id(self) -> str:
@@ -335,8 +337,8 @@ def _register_heif() -> None:
 
 
 # HEIC/HEIF (iPhone photos) isn't built into Pillow, and pillow_heif takes
-# ~80 ms to import: a background thread, started alongside the weight read
-# (preload_weights) or else by the first decode.
+# ~80 ms to import: a background thread, started by CLIPModel.__init__ or
+# else by the first decode.
 _heif_thread = threading.Thread(target=_register_heif, daemon=True)
 _heif_lock = threading.Lock()
 
@@ -436,10 +438,10 @@ def resolve_model_id(
 #   3. HF cache probing (~0.2 s): read the cache's directory layout directly
 #      instead of going through huggingface_hub.
 #   4. Weight read-ahead: the CLI pulls the weight file into the OS cache
-#      while torch imports, and preload_weights reads it into a state dict
-#      while the model skeleton is built.
+#      while torch imports, and CLIPModel.__init__ reads it into a state
+#      dict while the model skeleton is built (_read_weights_in_background).
 #   5. Fast init: build the model with load_weights=False, then assign the
-#      preloaded state dict.
+#      state dict that was read.
 #
 # Each is brittle in its own way (documented inline); when an assumption
 # breaks, we fall back to open_clip's normal path.
@@ -447,9 +449,6 @@ def resolve_model_id(
 
 _open_clip_module = None
 _open_clip_fast_path = False
-# Tagged with the (model_name, pretrained) it was read for.
-_preloaded_state_dict: tuple[tuple[str, str], dict] | None = None
-_preload_thread: "threading.Thread | None" = None
 
 
 # -- Hack 1: Import stubs -------------------------------------------------
@@ -653,7 +652,7 @@ def _suppress_open_clip_no_weights_warning():
     (``logging.warning(...)``), on its ``open_clip.factory`` logger in
     4.x. In our fast-init path the warning is technically correct at the
     moment it fires but stale a few lines later, after we
-    ``load_state_dict`` from preloaded weights.
+    ``load_state_dict`` from pre-read weights.
 
     A logger's filters only see records created on that logger, not ones
     propagated from children, so the filter goes on both loggers. It is
@@ -684,77 +683,47 @@ def _suppress_open_clip_no_weights_warning():
             lg.removeFilter(f)
 
 
-# -- Hacks 4 & 5: Background weight preload + fast init -------------------
+# -- Hacks 4 & 5: Background weight read + fast init ----------------------
 #
 # open_clip's normal path downloads + loads weights synchronously inside
-# create_model_and_transforms().  We split this into two cheaper steps:
+# create_model_and_transforms().  We split this into two steps that
+# overlap:
 #
-#   1. Reading the safetensors file in a background thread (preload_weights)
-#      while the open_clip import is still happening.
+#   1. Reading the checkpoint file in a background thread
+#      (_read_weights_in_background), started early in CLIPModel.__init__.
 #
-#   2. Constructing the model on CPU with load_weights=False, then
-#      assigning the pre-loaded state dict via load_state_dict(assign=True).
+#   2. Meanwhile, constructing the model skeleton with load_weights=False,
+#      then assigning the read state dict via load_state_dict(assign=True).
 #      This skips open_clip's download/checkpoint logic entirely.
 #
 # Float16 checkpoints (e.g. EVA02-L-14) are upcast to float32 before
 # assignment, since CPU inference expects float32 inputs.
 #
-# If the safetensors file isn't cached locally, or preload_weights wasn't
-# called, CLIPModel falls back to the normal open_clip path.
+# If the checkpoint isn't cached locally, or reading it fails, CLIPModel
+# falls back to the normal open_clip path.
 
-def preload_weights(model_name: str, pretrained: str) -> None:
-    """Start reading model weights from disk in a background thread.
+def _read_weights_in_background(
+    model_name: str, pretrained: str,
+) -> Future[dict] | None:
+    """Start reading the model's checkpoint in a background thread.
 
-    Call this early (e.g. during imports) so the state dict is warm by
-    the time CLIPModel.__init__ runs. Only works when weights are
-    locally cached in the HF hub directory.
+    Returns None when the checkpoint isn't cached locally.
     """
-    global _preload_thread, _preloaded_state_dict
-    if _preload_thread is not None:
-        return  # already started
-    needs_tf = _model_needs_transformers(model_name)
-    _import_open_clip(use_transformers=needs_tf)
     path = _cached_weight_path(model_name, pretrained)
     if path is None:
-        return
-
-    def _load():
-        global _preloaded_state_dict
-        if path.endswith(".safetensors"):
-            from safetensors.torch import load_file
-            state_dict = load_file(path)
-        else:
-            state_dict = torch.load(path, map_location="cpu", weights_only=True)
-        _preloaded_state_dict = ((model_name, pretrained), state_dict)
-
-    _preload_thread = threading.Thread(target=_load, daemon=True)
-    _preload_thread.start()
-    start_heif_registration()
-
-
-def _take_preloaded_state_dict(model_name: str, pretrained: str) -> dict | None:
-    """Wait for and consume the preloaded state dict, if it is for this model.
-
-    Clears the preload state so it can't be used twice. Returns None if no
-    preload was started, or if it was for another model or checkpoint:
-    load_state_dict(strict=True) would accept any checkpoint of the same
-    architecture, silently giving the wrong weights.
-    """
-    global _preload_thread, _preloaded_state_dict
-    if _preload_thread is None:
         return None
-    _preload_thread.join(timeout=30)
-    if _preload_thread.is_alive():
-        # Timed out waiting for background weight read; fall back to
-        # normal open_clip loading.
-        return None
-    loaded = _preloaded_state_dict
-    _preload_thread = None
-    _preloaded_state_dict = None
-    if loaded is None:
-        return None
-    loaded_for, state_dict = loaded
-    return state_dict if loaded_for == (model_name, pretrained) else None
+    executor = ThreadPoolExecutor(max_workers=1)
+    weights = executor.submit(_load_checkpoint, path)
+    executor.shutdown(wait=False)
+    return weights
+
+
+def _load_checkpoint(path: str) -> dict:
+    if path.endswith(".safetensors"):
+        from safetensors.torch import load_file
+        return load_file(path)
+    state_dict: dict = torch.load(path, map_location="cpu", weights_only=True)
+    return state_dict
 
 
 _INIT_PATCH_LOCK = threading.RLock()
@@ -804,9 +773,12 @@ def _init_from_state_dict(
     open_clip: Any,
     model_name: str,
     pretrained: str,
-    state_dict: dict,
-) -> None:
-    """Build model on CPU and load a pre-read state dict.
+    weights: Future[dict],
+) -> bool:
+    """Build model on CPU and load the state dict being read in *weights*.
+
+    Returns False if the read or load failed; the caller then takes
+    open_clip's normal path.
 
     The pretrained config specifies model-specific normalization
     (mean/std) and resize mode.  create_model(load_weights=False)
@@ -839,14 +811,22 @@ def _init_from_state_dict(
     # closing .to(device) a no-op; without it that call raises.
     with torch.device("meta"):
         model = _build("meta")
-    # Some checkpoints store weights in float16 (e.g. EVA02-L-14).
-    # Convert to float32 before loading so all parameters match the
-    # float32 input tensors produced by the image preprocessor.
-    state_dict = {
-        k: v.float() if v.is_floating_point() else v
-        for k, v in state_dict.items()
-    }
-    model.load_state_dict(state_dict, assign=True, strict=True)
+    try:
+        state_dict = weights.result()  # read in the background during the build
+        # Some checkpoints store weights in float16 (e.g. EVA02-L-14).
+        # Convert to float32 before loading so all parameters match the
+        # float32 input tensors produced by the image preprocessor.
+        state_dict = {
+            k: v.float() if v.is_floating_point() else v
+            for k, v in state_dict.items()
+        }
+        model.load_state_dict(state_dict, assign=True, strict=True)
+    except Exception as exc:
+        # The read failed (a truncated file, a .bin weights_only=True
+        # rejects) or the checkpoint doesn't fit (e.g. keys nested under
+        # "state_dict", which open_clip's loader unwraps).
+        log.debug("fast weight load failed, using open_clip's loader: %r", exc)
+        return False
     # A tensor the checkpoint doesn't supply (e.g. a non-persistent buffer)
     # would still be meta here, and would fail at forward time. Rebuild.
     if any(t.is_meta for t in [*model.parameters(), *model.buffers()]):
@@ -861,3 +841,4 @@ def _init_from_state_dict(
     from open_clip.transform import PreprocessCfg, image_transform_v2
     pp_cfg = PreprocessCfg(**model.visual.preprocess_cfg)
     clip.preprocess = image_transform_v2(pp_cfg, is_train=False)
+    return True
