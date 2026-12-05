@@ -560,8 +560,14 @@ def _expand_stdin_paths(path_args: list[str]) -> list[str]:
 
 
 def _check_paths(path_args: list[str]) -> None:
-    """Fail on a missing search path before any model work starts."""
+    """Fail on a missing search path before any model work starts.
+
+    Checks command-line paths only; _scan_files reports missing paths
+    read from stdin ('-'), so a long list isn't stat'd twice.
+    """
     for p in path_args:
+        if p == "-":
+            continue
         if not os.path.isfile(p) and not os.path.isdir(p):
             raise GrapeError(f"{p}: No such file or directory")
 
@@ -603,7 +609,7 @@ def _scan_files(
                 not_image_hits=not_image_hits,
             ))
             continue
-        # _check_paths saw it, so it was removed since: skip it.
+        # Read from stdin, or removed since _check_paths: skip it.
         print(f"grape: {p}: No such file or directory", file=sys.stderr)
 
     log.debug("scan_files: %d candidate files", len(items))
@@ -1358,7 +1364,6 @@ def _run_pipeline(
     """Run the full CLI pipeline on a small ThreadPoolExecutor."""
     # Cheap usage errors first, before any thread or model starts.
     like_records = _like_records(like_paths)
-    _check_paths(path_args)
     # Each dependent task is wrapped in a closure that calls .result()
     # on its inputs -- the executor schedules Futures, workers blocked
     # on .result() don't consume CPU. max_workers=4 covers the model,
@@ -1564,6 +1569,7 @@ def main() -> None:
 
     with cache_cm as cache:
         try:
+            _check_paths(args.path)
             _run_pipeline(
                 score_keywords=score_keywords,
                 keywords=keywords,

@@ -2007,6 +2007,22 @@ def test_missing_search_path_exits_before_any_work(tmp_path, monkeypatch):
     assert err == f"grape: {missing}: No such file or directory\n"
 
 
+def test_missing_stdin_path_is_skipped(tmp_path, monkeypatch):
+    """A missing path read from stdin is reported by the scan and skipped,
+    not checked up front (that would stat every listed file twice)."""
+    import io
+
+    good = tmp_path / "good.jpg"
+    Image.new("RGB", (2, 2)).save(good, format="JPEG")
+    missing = tmp_path / "missing.jpg"
+    _stub_pipeline(monkeypatch)
+    monkeypatch.setattr("sys.stdin", io.StringIO(f"{missing}\n{good}\n"))
+    out, err, code = run_main(["-q", "-k", "dog", "-"], monkeypatch)
+    assert code == 0
+    assert out == f"{_shell_quote(str(good))}\n"
+    assert err == f"grape: {missing}: No such file or directory\n"
+
+
 def test_keyword_error_does_not_wait_for_image_encoding(tmp_path, monkeypatch):
     """A failed keyword encode is reported while images are still encoding."""
     import threading
