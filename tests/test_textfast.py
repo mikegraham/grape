@@ -158,3 +158,11 @@ def test_many_prompts_go_to_torch(monkeypatch):
     monkeypatch.setattr(lazy, "_ensure_loaded", lambda: Model())
     texts = ["dog"] * (cli.FAST_TEXT_MAX_PROMPTS + 1)
     assert lazy.encode_texts(texts).shape == (len(texts), 4)
+
+
+def test_default_context_length_is_open_clips():
+    import open_clip
+
+    from grape.openclip_files import DEFAULT_CONTEXT_LENGTH
+
+    assert DEFAULT_CONTEXT_LENGTH == open_clip.tokenizer.DEFAULT_CONTEXT_LENGTH

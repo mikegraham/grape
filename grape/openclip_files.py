@@ -23,6 +23,9 @@ from grape.hf_cache import cached_file_from_repo
 
 log = logging.getLogger("grape")
 
+# open_clip.tokenizer.DEFAULT_CONTEXT_LENGTH, for configs that give none.
+DEFAULT_CONTEXT_LENGTH = 77
+
 
 def builtin_model_config(model_name: str) -> dict | None:
     """open_clip's built-in JSON config for *model_name*, or None."""
@@ -158,4 +161,5 @@ def sentencepiece_tokenizer(text_cfg: dict) -> SentencePieceTokenizer | None:
     model_file = sentencepiece_equivalent(snapshot / "tokenizer.json")
     if model_file is None:
         return None
-    return SentencePieceTokenizer(model_file, snapshot, text_cfg["context_length"])
+    context_length = text_cfg.get("context_length", DEFAULT_CONTEXT_LENGTH)
+    return SentencePieceTokenizer(model_file, snapshot, context_length)
