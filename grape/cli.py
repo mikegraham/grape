@@ -1130,7 +1130,9 @@ def _user_cache_dir() -> str:
     """
     if sys.platform.startswith("linux"):
         base = os.environ.get("XDG_CACHE_HOME", "").strip()
-        return os.path.join(base or os.path.expanduser("~/.cache"), "grape")
+        if not base:  # unset or empty
+            base = os.path.expanduser("~/.cache")
+        return os.path.join(base, "grape")
     from platformdirs import user_cache_dir
     return user_cache_dir("grape")
 
