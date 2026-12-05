@@ -189,7 +189,7 @@ class CLIPModel:
 
         Skips open_clip's download/checkpoint logic by constructing the
         model with load_weights=False and assigning the pre-read tensors.
-        Returns False if the read failed.
+        Returns False if the read or load failed.
         """
         return _init_from_state_dict(
             self, open_clip, model_name, pretrained, weights,
@@ -777,8 +777,8 @@ def _init_from_state_dict(
 ) -> bool:
     """Build model on CPU and load the state dict being read in *weights*.
 
-    Returns False, building nothing, if the read failed; the caller then
-    takes open_clip's normal path.
+    Returns False if the read or load failed; the caller then takes
+    open_clip's normal path.
 
     The pretrained config specifies model-specific normalization
     (mean/std) and resize mode.  create_model(load_weights=False)
@@ -813,18 +813,20 @@ def _init_from_state_dict(
         model = _build("meta")
     try:
         state_dict = weights.result()  # read in the background during the build
+        # Some checkpoints store weights in float16 (e.g. EVA02-L-14).
+        # Convert to float32 before loading so all parameters match the
+        # float32 input tensors produced by the image preprocessor.
+        state_dict = {
+            k: v.float() if v.is_floating_point() else v
+            for k, v in state_dict.items()
+        }
+        model.load_state_dict(state_dict, assign=True, strict=True)
     except Exception as exc:
-        # E.g. a truncated file, or a .bin that weights_only=True rejects.
-        log.debug("fast weight read failed, using open_clip's loader: %r", exc)
+        # The read failed (a truncated file, a .bin weights_only=True
+        # rejects) or the checkpoint doesn't fit (e.g. keys nested under
+        # "state_dict", which open_clip's loader unwraps).
+        log.debug("fast weight load failed, using open_clip's loader: %r", exc)
         return False
-    # Some checkpoints store weights in float16 (e.g. EVA02-L-14).
-    # Convert to float32 before loading so all parameters match the
-    # float32 input tensors produced by the image preprocessor.
-    state_dict = {
-        k: v.float() if v.is_floating_point() else v
-        for k, v in state_dict.items()
-    }
-    model.load_state_dict(state_dict, assign=True, strict=True)
     # A tensor the checkpoint doesn't supply (e.g. a non-persistent buffer)
     # would still be meta here, and would fail at forward time. Rebuild.
     if any(t.is_meta for t in [*model.parameters(), *model.buffers()]):
