@@ -83,6 +83,9 @@ Results are listed best match first.
   grape -R -n 200 --keywords blurry --view ~/Pictures | xargs rm --
   ```
 
+  On Linux, `--view` also needs `pip install pywebview[qt]` or
+  `pywebview[gtk]` ([details](https://pywebview.flowrl.com/guide/installation.html)).
+
 > [!NOTE]
 > When using `--view`, keep `-n` at 500 or less: the window gets slow
 > with too many results.
