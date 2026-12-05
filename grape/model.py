@@ -427,30 +427,22 @@ def resolve_model_id(
 
 
 # ---------------------------------------------------------------------------
-# Startup hacks
+# Startup hacks: loading the model faster than open_clip's normal path.
 #
-# Everything below exists to reduce startup latency. The normal open_clip
-# path (import open_clip -> create_model -> load_checkpoint) takes ~3s on
-# a cold start.  These hacks bring it to ~1s by:
+#   1. Import stubs (CLI only, ~3 s): stand-ins for transformers and
+#      torch._dynamo (and its sympy), skipped by `import open_clip`.
+#   2. Fast tokenizers: SentencePiece or the tokenizers library instead of
+#      transformers (grape.openclip_files, _FastHFTokenizer).
+#   3. HF cache probing (~0.2 s): read the cache's directory layout directly
+#      instead of going through huggingface_hub.
+#   4. Weight read-ahead: the CLI pulls the weight file into the OS cache
+#      while torch imports, and preload_weights reads it into a state dict
+#      while the model skeleton is built.
+#   5. Fast init: build the model with load_weights=False, then assign the
+#      preloaded state dict.
 #
-#   1. Import stubs (~2.7s saved, CLI only): fake modules in sys.modules
-#      so that `import open_clip` skips heavy dependencies we never use
-#      (transformers, CoCa, timm, torch._dynamo/sympy).
-#
-#   2. HF cache probing (~0.2s saved): read the HF Hub cache directory
-#      layout directly instead of going through huggingface_hub APIs.
-#
-#   3. Background weight preload: start reading weights from disk in a
-#      thread while the open_clip import is still happening, so the
-#      state dict is warm by the time we need it.
-#
-#   4. Fast init from state dict: construct the model with
-#      load_weights=False, then assign the pre-loaded state dict.
-#      Skips open_clip's download/checkpoint logic entirely.
-#
-# Each hack is brittle in a specific way (documented inline). When an
-# assumption breaks, we fall back to the normal open_clip path -- slower
-# but correct.
+# Each is brittle in its own way (documented inline); when an assumption
+# breaks, we fall back to open_clip's normal path.
 # ---------------------------------------------------------------------------
 
 _open_clip_module = None
@@ -576,7 +568,7 @@ def _requires_transformers(exc: Exception) -> bool:
     return _is_stub(sys.modules.get("transformers"))
 
 
-# -- Hack 2: HF cache probing ---------------------------------------------
+# -- Hack 3: HF cache probing ---------------------------------------------
 #
 # huggingface_hub's Python API adds ~0.2s of overhead to locate a cached
 # file. We probe the cache directory layout directly: the structure is
@@ -692,7 +684,7 @@ def _suppress_open_clip_no_weights_warning():
             lg.removeFilter(f)
 
 
-# -- Hacks 3 & 4: Background weight preload + fast init -------------------
+# -- Hacks 4 & 5: Background weight preload + fast init -------------------
 #
 # open_clip's normal path downloads + loads weights synchronously inside
 # create_model_and_transforms().  We split this into two cheaper steps:
