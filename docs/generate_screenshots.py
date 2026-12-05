@@ -76,10 +76,15 @@ def screenshot_inputs_hash() -> str:
 def _run_grape(args: list[str]) -> str:
     result = subprocess.run(
         [sys.executable, "-m", "grape", "--no-cache", "--model", MODEL, *args],
-        capture_output=True, text=True, check=True, cwd=REPO,
+        capture_output=True, text=True, cwd=REPO,
         # Snapshots are CPU fp32 output; GPU fp16 can flip a third decimal.
         env={**os.environ, "GRAPE_DEVICE": "cpu"},
     )
+    # Exit 2: the fixtures hold a truncated JPEG on purpose.
+    if result.returncode != 2:
+        raise subprocess.CalledProcessError(
+            result.returncode, result.args, result.stdout, result.stderr,
+        )
     return result.stdout
 
 

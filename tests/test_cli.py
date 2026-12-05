@@ -54,8 +54,7 @@ def run_main(args, monkeypatch):
     monkeypatch.setattr("sys.stdout", out)
     monkeypatch.setattr("sys.stderr", err)
     try:
-        main()
-        code = 0
+        code = main()
     except SystemExit as e:
         code = e.code if isinstance(e.code, int) else 1
     return out.getvalue(), err.getvalue(), code
@@ -557,7 +556,7 @@ def test_stdout_closed_before_final_flush_exits_quietly():
 
 
 def test_unexpected_error_exits_without_waiting_for_workers():
-    """An unexpected error exits 1 with its traceback at once, not after
+    """An unexpected error exits 2 with its traceback at once, not after
     the pipeline's worker threads finish."""
     import subprocess
     import sys
@@ -576,7 +575,7 @@ def test_unexpected_error_exits_without_waiting_for_workers():
     proc = subprocess.run(
         [sys.executable, "-c", code], capture_output=True, text=True, timeout=30,
     )
-    assert proc.returncode == 1
+    assert proc.returncode == 2
     assert proc.stderr.startswith("Traceback")
     assert proc.stderr.endswith("RuntimeError: boom\n")
 
@@ -589,7 +588,7 @@ def test_nonexistent_path_errors(monkeypatch):
         ["-q", "-k", "dog", "/tmp/grape_nonexistent_path_xyz"],
         monkeypatch,
     )
-    assert code != 0
+    assert code == 2
     assert "No such file" in err
 
 
@@ -605,7 +604,7 @@ def test_no_images_exits(tmp_path, monkeypatch):
     """Empty directory with -r exits with an error."""
     _stub_pipeline(monkeypatch)
     _, err, code = run_main(["-q", "-R", "-k", "dog", str(tmp_path)], monkeypatch)
-    assert code != 0
+    assert code == 1
     assert "no images found" in err
 
 
@@ -1732,7 +1731,7 @@ def test_corrupt_cache_prints_message(tmp_path, monkeypatch):
         ["-q", "--cache", str(db), "-k", "dog", str(img)],
         monkeypatch,
     )
-    assert code == 1
+    assert code == 2
     assert "corrupted" in err
     assert str(db) in err
 
@@ -1933,7 +1932,7 @@ def _stub_pipeline_with_real_like(monkeypatch, model):
 
 @pytest.mark.parametrize("quiet", [True, False])
 def test_like_unreadable_file_exits_cleanly(tmp_path, monkeypatch, quiet):
-    """A corrupt --like image gives `grape: <path>: <reason>`, exit 1,
+    """A corrupt --like image gives `grape: <path>: <reason>`, exit 2,
     with nothing else on stderr (no half-printed "Loading model...")."""
     good = tmp_path / "good.jpg"
     Image.new("RGB", (2, 2)).save(good, format="JPEG")
@@ -1948,7 +1947,7 @@ def test_like_unreadable_file_exits_cleanly(tmp_path, monkeypatch, quiet):
     if quiet:
         args.insert(0, "-q")
     out, err, code = run_main(args, monkeypatch)
-    assert code == 1
+    assert code == 2
     assert out == ""
     assert err == f"grape: {bad}: cannot identify image file '{bad}'\n"
 
@@ -1971,7 +1970,7 @@ def test_like_missing_file_exits_before_any_work(tmp_path, monkeypatch):
         ["-q", "--no-cache", "-k", "dog", "--like", str(missing), str(good)],
         monkeypatch,
     )
-    assert code == 1
+    assert code == 2
     assert out == ""
     assert err == f"grape: {missing}: {_no_such_file(missing)}\n"
 
@@ -1994,7 +1993,7 @@ def test_missing_search_path_exits_before_any_work(tmp_path, monkeypatch):
         ["-q", "--cache", str(cache), "-k", "dog", str(good), str(missing)],
         monkeypatch,
     )
-    assert code == 1
+    assert code == 2
     assert out == ""
     assert err == f"grape: {missing}: No such file or directory\n"
     assert not cache.exists()  # checked before the cache is opened
@@ -2002,18 +2001,37 @@ def test_missing_search_path_exits_before_any_work(tmp_path, monkeypatch):
 
 def test_missing_stdin_path_is_skipped(tmp_path, monkeypatch):
     """A missing path read from stdin is reported by the scan and skipped,
-    not checked up front (that would stat every listed file twice)."""
+    not checked up front (that would stat every listed file twice). The
+    rest still print, and the run exits 2, as grep does."""
     import io
 
-    good = tmp_path / "good.jpg"
-    Image.new("RGB", (2, 2)).save(good, format="JPEG")
+    first = tmp_path / "first.jpg"
+    last = tmp_path / "last.jpg"
+    Image.new("RGB", (2, 2)).save(first, format="JPEG")
+    Image.new("RGB", (2, 2)).save(last, format="JPEG")
     missing = tmp_path / "missing.jpg"
     _stub_pipeline(monkeypatch)
-    monkeypatch.setattr("sys.stdin", io.StringIO(f"{missing}\n{good}\n"))
+    monkeypatch.setattr(
+        "sys.stdin", io.StringIO(f"{first}\n{missing}\n{last}\n"),
+    )
     out, err, code = run_main(["-q", "-k", "dog", "-"], monkeypatch)
-    assert code == 0
-    assert out == f"{_shell_quote(str(good))}\n"
+    assert code == 2
+    assert out == f"{_shell_quote(str(first))}\n{_shell_quote(str(last))}\n"
     assert err == f"grape: {missing}: No such file or directory\n"
+
+
+def test_nothing_above_threshold_exits_1(tmp_path, monkeypatch):
+    """No match is exit 1, as grep does, with its own message only."""
+    image = tmp_path / "a.jpg"
+    Image.new("RGB", (2, 2)).save(image, format="JPEG")
+    _stub_pipeline(monkeypatch, score=0.5)
+    out, err, code = run_main(
+        ["-q", "-t", "0.9", "-k", "dog", str(image)], monkeypatch,
+    )
+    assert code == 1
+    assert out == ""
+    assert err.endswith("\ngrape: no images above threshold\n")
+    assert "no images found" not in err
 
 
 def test_unreadable_image_is_reported_even_with_quiet(tmp_path, monkeypatch):
@@ -2042,9 +2060,10 @@ def test_unreadable_image_is_reported_even_with_quiet(tmp_path, monkeypatch):
         cli_mod, "_combine_query_embeddings",
         lambda *_a: np.ones((1, 2), dtype=np.float32),
     )
-    out, err, _ = run_main(
+    out, err, code = run_main(
         ["-q", "--no-cache", "-k", "dog", str(good), str(bad)], monkeypatch,
     )
+    assert code == 2
     assert out == f"{_shell_quote(str(good))}\n"
     assert err == f"grape: {bad}: Permission denied\n"
 
@@ -2079,7 +2098,7 @@ def test_keyword_error_does_not_wait_for_image_encoding(tmp_path, monkeypatch):
         assert not scored.is_set()
     finally:
         release.set()
-    assert code == 1
+    assert code == 2
     assert err == "grape: keyword encode failed\n"
 
 

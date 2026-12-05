@@ -145,7 +145,7 @@ def _get_webview() -> Any:
 
 
 class GrapeError(Exception):
-    """User-facing failure: printed as ``grape: <message>`` with exit 1."""
+    """User-facing failure: printed as ``grape: <message>`` with exit 2."""
 
 
 def _os_reason(e: OSError) -> str:
@@ -812,12 +812,6 @@ def _filter_and_sort(
     Runs on the main thread after the executor finishes.
     """
 
-    if not table.paths:
-        # Checked after encoding: the scan lists candidates, and only
-        # decoding shows which files are images.
-        print("grape: no images found", file=sys.stderr)
-        sys.exit(1)
-
     if not quiet:
         n = len(table.paths)
         query_text = _format_query_summary(
@@ -1400,8 +1394,11 @@ def _run_pipeline(
     verbose: bool,
     print0: bool,
     view: bool,
-) -> None:
-    """Run the full CLI pipeline on a small ThreadPoolExecutor."""
+) -> int:
+    """Run the full CLI pipeline on a small ThreadPoolExecutor.
+
+    Returns the number of results output (or displayed, for --view).
+    """
     # Cheap usage errors first, before any thread or model starts.
     like_records = _like_records(like_paths)
     # Each dependent task is wrapped in a closure that calls .result()
@@ -1470,13 +1467,19 @@ def _run_pipeline(
         # exits without joining the threads.
         ex.shutdown(wait=False, cancel_futures=True)
 
+    if not table.paths:
+        # Checked after encoding: the scan lists candidates, and only
+        # decoding shows which files are images.
+        print("grape: no images found", file=sys.stderr)
+        return 0
+
     # Post-processing and output run on the main thread (pywebview
     # requires it, and stdout is cleaner without thread interleaving).
     ranking = _filter_and_sort(
         table, keywords, exclude_keywords, like_paths,
         threshold, top, quiet,
     )
-    _emit(
+    return _emit(
         ranking, keywords, exclude_keywords, like_paths,
         scores, verbose, print0, view, quiet,
     )
@@ -1547,7 +1550,12 @@ def _stub_imports_HACK() -> None:
     stub("torch._dynamo", disable=disable, utils=sys.modules["torch._dynamo.utils"])
 
 
-def main() -> None:
+def main() -> int:
+    """Run grape; return the exit status, as grep does.
+
+    0: something matched. 1: nothing matched. 2: an error, even if
+    some results were printed.
+    """
     _stub_imports_HACK()
     parser = _build_parser()
 
@@ -1580,7 +1588,7 @@ def main() -> None:
         _check_paths(args.path)
     except GrapeError as e:
         print(f"grape: {e}", file=sys.stderr)
-        sys.exit(1)
+        return 2
 
     # Open cache before scanning so iter_image_records can skip files
     # already known not to be images.
@@ -1602,7 +1610,7 @@ def main() -> None:
                 cache_cm = nullcontext()
             else:
                 print(f"grape: cannot open cache {args.cache}: {e}", file=sys.stderr)
-                sys.exit(1)
+                return 2
         except sqlite3.DatabaseError as e:
             if is_default_cache:
                 print(f"grape: cache disabled: {args.cache}: {e}", file=sys.stderr)
@@ -1613,7 +1621,7 @@ def main() -> None:
                     f"grape: delete it and retry",
                     file=sys.stderr,
                 )
-                sys.exit(1)
+                return 2
         except OSError as e:
             # makedirs of the default cache parent failed.
             print(f"grape: cache disabled: {args.cache}: {e}", file=sys.stderr)
@@ -1621,9 +1629,10 @@ def main() -> None:
     else:
         cache_cm = nullcontext()
 
+    report = ScanReport()
     with cache_cm as cache:
         try:
-            _run_pipeline(
+            n_shown = _run_pipeline(
                 score_keywords=score_keywords,
                 keywords=keywords,
                 exclude_keywords=exclude_keywords,
@@ -1632,7 +1641,7 @@ def main() -> None:
                 pretrained=pretrained,
                 prompt_templates=prompt_templates,
                 cache=cache,
-                report=ScanReport(),
+                report=report,
                 cached_only=args.cached_only,
                 quiet=args.quiet,
                 path_args=_expand_stdin_paths(args.path),
@@ -1647,7 +1656,13 @@ def main() -> None:
         except GrapeError as e:
             # From the main thread, or an executor worker via .result().
             print(f"grape: {e}", file=sys.stderr)
-            sys.exit(1)
+            return 2
+
+    if report.had_error:
+        return 2
+    if n_shown == 0:
+        return 1
+    return 0
 
 
 def run() -> None:
@@ -1659,10 +1674,9 @@ def run() -> None:
     exit goes this way, errors included: a normal exit would wait for the
     pipeline's worker threads, which may still be encoding the library.
     """
-    status = 0
     try:
         try:
-            main()
+            status = main()
         finally:
             # Inside the outer try: the reader may close before this flush.
             sys.stdout.flush()
@@ -1680,7 +1694,7 @@ def run() -> None:
         status = 1
     except BaseException:
         traceback.print_exc()
-        status = 1
+        status = 2
     sys.stderr.flush()
     os._exit(status)
 

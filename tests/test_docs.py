@@ -73,10 +73,12 @@ def test_text_snapshot_matches_grape_output(snapshot: str, args_attr: str) -> No
     args = getattr(mod, args_attr)
     result = subprocess.run(
         [sys.executable, "-m", "grape", "--no-cache", "--model", mod.MODEL, *args],
-        capture_output=True, text=True, check=True,
+        capture_output=True, text=True,
         # Snapshots are CPU fp32 output; GPU fp16 can flip a third decimal.
         env={**os.environ, "GRAPE_DEVICE": "cpu"},
     )
+    # Exit 2: the fixtures hold a truncated JPEG on purpose.
+    assert result.returncode == 2, result.stderr
     actual = result.stdout.replace(str(mod.FIXTURES), "tests/fixtures")
     expected = (DOCS / snapshot).read_text()
     assert actual == expected, (
