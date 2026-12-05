@@ -313,6 +313,21 @@ def test_embed_dim(clip_model):
     assert clip_model.embed_dim() == 512
 
 
+def test_open_clip_path_matches_fast_init(clip_model, fixtures_dir, monkeypatch):
+    """Without a locally cached checkpoint, CLIPModel loads through
+    open_clip's own path, and gives the fast init's embeddings."""
+    import grape.model as gm
+
+    monkeypatch.setattr(gm, "_cached_weight_path", lambda *args: None)
+    model = gm.CLIPModel(clip_model._model_name, clip_model._pretrained, quiet=True)
+    # Not exact: images may run in fp16 on a GPU.
+    image = str(fixtures_dir / "dog.jpg")
+    image_sim = model.encode_image(image) @ clip_model.encode_image(image).T
+    assert float(image_sim[0, 0]) > 0.9999
+    text_sim = model.encode_texts(["a dog"]) @ clip_model.encode_texts(["a dog"]).T
+    assert float(text_sim[0, 0]) > 0.9999
+
+
 def test_hf_tokenizer_loads_from_local_snapshot(monkeypatch, tmp_path):
     """Regression: HFTokenizer given a repo id probes the Hub for config.json
     on every load, and fails hard offline because a 404 is never cached.
