@@ -138,10 +138,10 @@ class CLIPModel:
         """fp16 autocast off-CPU: matmuls run on tensor cores (Intel XMX,
         NVIDIA) at ~4x fp32 speed. Scores move by <0.001, well inside the
         noise between models; bf16 drifts ~10x more, so fp16 it is."""
-        if self.device == "cpu":
-            return nullcontext()
-        # autocast takes the device type: "cuda", not "cuda:1".
+        # The device type: "cuda", not "cuda:1"; "cpu" for "cpu:0" too.
         device_type = torch.device(self.device).type
+        if device_type == "cpu":
+            return nullcontext()
         return torch.autocast(device_type, dtype=torch.float16)
 
     def _init_model(
