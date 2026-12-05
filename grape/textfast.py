@@ -13,6 +13,7 @@ models, text_encoder returns None and grape uses torch as before.
 from __future__ import annotations
 
 import json
+import logging
 from typing import Any
 
 import numpy as np
@@ -25,6 +26,8 @@ from grape.openclip_files import (
     builtin_model_config,
     sentencepiece_tokenizer,
 )
+
+log = logging.getLogger("grape")
 
 # The text towers this runs: SigLIP 2's (pre-norm, bidirectional, last
 # token pooled, tanh GELU). A config with anything else (or more) isn't.
@@ -53,10 +56,34 @@ def text_encoder(model_name: str, model_id: str) -> TextEncoder | None:
     weights = hf_cache.cached_weight_file(hf_hub, commit) if commit else None
     if weights is None or weights.suffix != ".safetensors":
         return None
+    tensors = _open_safetensors(str(weights))
+    # A tensor that's missing, or in a dtype NumPy can't read (BF16): torch.
+    for name in _weight_names(text_cfg["layers"]):
+        if name not in tensors:
+            log.debug("textfast: no usable %s in %s", name, weights)
+            return None
     tokenizer = sentencepiece_tokenizer(text_cfg)
     if tokenizer is None:
         return None
-    return TextEncoder(str(weights), tokenizer, text_cfg)
+    return TextEncoder(tensors, tokenizer, text_cfg)
+
+
+def _weight_names(layers: int) -> list[str]:
+    """The checkpoint tensors TextEncoder reads."""
+    names = [
+        "text.token_embedding.weight", "text.positional_embedding",
+        "text.ln_final.weight", "text.ln_final.bias",
+        "text.text_projection.weight", "text.text_projection.bias",
+    ]
+    for i in range(layers):
+        p = f"text.transformer.resblocks.{i}."
+        for part in (
+            "ln_1.", "attn.in_proj_", "attn.out_proj.",
+            "ln_2.", "mlp.c_fc.", "mlp.c_proj.",
+        ):
+            names.append(p + part + "weight")
+            names.append(p + part + "bias")
+    return names
 
 
 def supports(text_cfg: dict) -> bool:
@@ -66,7 +93,8 @@ def supports(text_cfg: dict) -> bool:
 
 
 def _open_safetensors(path: str) -> dict[str, NDArray[Any]]:
-    """Memory-map a safetensors file: {name: array view}."""
+    """Memory-map a safetensors file: {name: array view}, leaving out
+    tensors in dtypes other than F32 and F16."""
     dtypes = {"F32": np.float32, "F16": np.float16}
     raw = np.memmap(path, dtype=np.uint8, mode="r")
     size = int(raw[:8].view("<u8")[0])
@@ -101,9 +129,10 @@ class TextEncoder:
     """SigLIP 2's text tower, in NumPy, from an open_clip checkpoint."""
 
     def __init__(
-        self, weights: str, tokenizer: SentencePieceTokenizer, text_cfg: dict,
+        self, tensors: dict[str, NDArray[Any]],
+        tokenizer: SentencePieceTokenizer, text_cfg: dict,
     ) -> None:
-        self._t = _open_safetensors(weights)
+        self._t = tensors
         self._tokenize = tokenizer
         self._heads = text_cfg["heads"]
         self._layers = text_cfg["layers"]

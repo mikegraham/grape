@@ -22,9 +22,9 @@ TINY_TEXT_CFG = {
 }
 
 
-def _save_tiny_checkpoint(path):
+def _save_tiny_checkpoint(path, dtype=None):
     """Build the tower with open_clip (random weights), save it as an
-    open_clip checkpoint would hold it, and return it."""
+    open_clip checkpoint would hold it (in *dtype*, if given), and return it."""
     import torch
     from open_clip.model import _build_text_tower
     from safetensors.torch import save_file
@@ -35,6 +35,8 @@ def _save_tiny_checkpoint(path):
         for param in tower.parameters():  # biases start at zero otherwise
             param.copy_(torch.randn(param.shape, generator=generator) * 0.2)
     state = {f"text.{k}": v.contiguous() for k, v in tower.state_dict().items()}
+    if dtype is not None:
+        state = {k: v.to(dtype) for k, v in state.items()}
     save_file(state, str(path))
     return tower
 
@@ -48,7 +50,8 @@ def test_matches_torch_on_a_random_tower(tmp_path):
     with torch.no_grad():
         want = tower(torch.from_numpy(ids)).numpy()
     want /= np.linalg.norm(want, axis=-1, keepdims=True)
-    encoder = textfast.TextEncoder(str(path), tokenizer=None, text_cfg=TINY_TEXT_CFG)
+    tensors = textfast._open_safetensors(str(path))
+    encoder = textfast.TextEncoder(tensors, tokenizer=None, text_cfg=TINY_TEXT_CFG)
     got = encoder.encode_ids(ids)
     assert got.dtype == np.float32
     assert (got * want).sum(-1).min() > 0.9999
@@ -92,7 +95,8 @@ def test_cli_encodes_keywords_without_importing_torch(tmp_path):
 
         def text_encoder(model_name, model_id):
             path = {str(tmp_path / "open_clip_model.safetensors")!r}
-            return textfast.TextEncoder(path, tokenize, {TINY_TEXT_CFG!r})
+            tensors = textfast._open_safetensors(path)
+            return textfast.TextEncoder(tensors, tokenize, {TINY_TEXT_CFG!r})
 
         textfast.text_encoder = text_encoder
 
@@ -108,6 +112,24 @@ def test_cli_encodes_keywords_without_importing_torch(tmp_path):
         [sys.executable, "-c", script], capture_output=True, text=True, check=True,
     )
     assert out.stdout.split() == ["(2,", "16)", "org/tiny@abc", "False"]
+
+
+@pytest.mark.parametrize("dtype", ["float16", "bfloat16"])
+def test_no_encoder_for_weights_numpy_cannot_read(tmp_path, monkeypatch, dtype):
+    """F16 weights are read; BF16 ones (NumPy has no bfloat16) mean torch."""
+    import torch
+
+    path = tmp_path / "open_clip_model.safetensors"
+    _save_tiny_checkpoint(path, getattr(torch, dtype))
+    monkeypatch.setattr(
+        textfast, "builtin_model_config", lambda name: {"text_cfg": TINY_TEXT_CFG},
+    )
+    monkeypatch.setattr(
+        textfast.hf_cache, "cached_weight_file", lambda repo, commit: path,
+    )
+    monkeypatch.setattr(textfast, "sentencepiece_tokenizer", lambda text_cfg: object())
+    encoder = textfast.text_encoder("tiny", "org/tiny@abc")
+    assert (encoder is not None) == (dtype == "float16")
 
 
 @pytest.mark.parametrize("model_id", ["org/tiny", "org/missing@abc"])
