@@ -346,7 +346,7 @@ def test_show_in_webview_calls_create_window_and_start(monkeypatch):
     loaded_html: list[str] = []
     class FakeWebview:
         def __init__(self):
-            self.settings = {"OPEN_DEVTOOLS_IN_DEBUG": True}
+            self.settings = {"OPEN_DEVTOOLS_IN_DEBUG": True, "ALLOW_DOWNLOADS": False}
 
         def create_window(self, *args, **kwargs):
             calls.append(("create", args, kwargs))
@@ -374,6 +374,7 @@ def test_show_in_webview_calls_create_window_and_start(monkeypatch):
     assert calls[1][1]["debug"] is True
     assert Path(calls[1][1]["icon"]).is_file()  # shipped with the package
     assert fake_webview.settings["OPEN_DEVTOOLS_IN_DEBUG"] is False
+    assert fake_webview.settings["ALLOW_DOWNLOADS"] is True
 
 
 # --- argument validation ---
