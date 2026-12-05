@@ -19,7 +19,7 @@ from typing import TYPE_CHECKING, Any
 # for a ~4ms matmul. It reads this only at load, so set it just for numpy.
 _blas_threads = os.environ.get("OPENBLAS_NUM_THREADS")
 os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
-import numpy  # noqa: E402, F401, ICN001
+import numpy as np  # noqa: E402
 
 if _blas_threads is None:
     del os.environ["OPENBLAS_NUM_THREADS"]
@@ -35,7 +35,6 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
     import jinja2
-    import numpy as np
     from numpy.typing import NDArray
 
     from grape.cache import EmbeddingCache, EmbeddingIndex
@@ -275,7 +274,6 @@ def _encode_keywords(
     keyword over an indexed library then never imports torch. Otherwise
     torch loads for the images anyway, and encodes the text too.
     """
-    import numpy as np
 
     model_id = cache_context[0] if cache_context else None
 
@@ -403,7 +401,6 @@ def _encode_like_images(
     A reference PIL can't decode is a hard error (``GrapeError``), for
     the same reason _like_records rejects a missing one.
     """
-    import numpy as np
     model_id, _index = cache_context
     embeddings = []
     for record in like_records:
@@ -443,7 +440,6 @@ def _combine_query_embeddings(
     like_emb: NDArray[np.float32] | None,
 ) -> NDArray[np.float32]:
     """Stack text and --like image query embeddings into one matrix."""
-    import numpy as np
     parts = [e for e in (text_emb, like_emb) if e is not None]
     return np.vstack(parts)
 
@@ -684,7 +680,6 @@ def _score_all(
     *get_query* is only called once the new images are encoded, so image
     encoding doesn't wait for the keywords to be encoded.
     """
-    import numpy as np
 
     from grape.search import ENCODE_BATCH_SIZE, _get_embeddings
 
@@ -777,7 +772,6 @@ def _filter_and_sort(
 
     Runs on the main thread after the executor finishes.
     """
-    import numpy as np
 
     table, scan_done = score_result
 
@@ -820,7 +814,6 @@ def _scored_images(
     like_paths: list[str],
 ) -> list[ScoredImage]:
     """Per-query score breakdown of each ranked image, for -s/-v/--view."""
-    import numpy as np
 
     table = ranking.table
     labels = keywords + [f"not:{kw}" for kw in exclude_keywords]
@@ -990,7 +983,6 @@ def _combined_scores(
 
     Columns of ``sims`` are ordered as in ``ScoreTable``.
     """
-    import numpy as np
 
     sims64 = sims.astype(np.float64)
     exclude = slice(n_include, n_include + n_exclude)
