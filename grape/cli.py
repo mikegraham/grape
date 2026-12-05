@@ -426,7 +426,7 @@ def _encode_like_images(
             raise GrapeError(f"{p}: {_os_reason(e)}") from e
         if cache is not None:
             # The model is loaded now, so use its real id like
-            # _get_embeddings does, not the cheap cached one.
+            # _encode_and_cache does, not the cheap cached one.
             cache.put(
                 p, model.model_id(), emb,
                 path_key=record.path_key, file_stat=record.file_stat,
@@ -681,7 +681,7 @@ def _score_all(
     encoding doesn't wait for the keywords to be encoded.
     """
 
-    from grape.search import ENCODE_BATCH_SIZE, _get_embeddings
+    from grape.search import ENCODE_BATCH_SIZE, _encode_and_cache
 
     image_emb, cached_rows, cached_items, uncached_items, scan_done = prepared
 
@@ -716,7 +716,7 @@ def _score_all(
             with cache.deferred_commits() if cache is not None else nullcontext():
                 # Key by the scan's stat: if the file changes mid-encode, the
                 # next run re-encodes instead of trusting a stale embedding.
-                embeddings = _get_embeddings(model, chunk, cache)
+                embeddings = _encode_and_cache(model, chunk, cache)
                 for item, img_emb in zip(chunk, embeddings, strict=True):
                     if isinstance(img_emb, OSError) and img_emb.errno is not None:
                         # Unreadable (permissions, deleted mid-run): skip it

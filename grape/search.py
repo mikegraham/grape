@@ -153,35 +153,24 @@ def iter_image_records(
                 )
 
 
-def _get_embeddings(
+def _encode_and_cache(
     model: CLIPModel | _LazyModel,
     items: list[ImageRecord],
     cache: EmbeddingCache | None,
 ) -> list[NDArray[np.float32] | OSError | SyntaxError]:
-    """Batched ``_get_embedding``: one model call for all cache misses.
+    """Encode images in one model call and cache their embeddings.
 
-    An unreadable file's slot holds its exception (see
+    Callers pass only uncached images (see _prepare_cached_embeddings). An
+    unreadable file's slot holds its exception (see
     ``CLIPModel.encode_images``) and is not cached.
     """
-    results: list[NDArray[np.float32] | OSError | SyntaxError | None] = []
-    missing = []
-    for item in items:
-        cached = None
-        if cache is not None:
-            cached = cache.get(
-                item.path, model.model_id(),
-                path_key=item.path_key, file_stat=item.file_stat,
-            )
-        if cached is None:
-            missing.append(len(results))
-        results.append(cached)
-    if missing:
-        fresh = model.encode_images([items[i].path for i in missing])
-        for i, emb in zip(missing, fresh, strict=True):
-            results[i] = emb
-            if cache is not None and not isinstance(emb, BaseException):
+    results = model.encode_images([item.path for item in items])
+    if cache is not None:
+        model_id = model.model_id()
+        for item, emb in zip(items, results, strict=True):
+            if not isinstance(emb, BaseException):
                 cache.put(
-                    items[i].path, model.model_id(), emb,
-                    path_key=items[i].path_key, file_stat=items[i].file_stat,
+                    item.path, model_id, emb,
+                    path_key=item.path_key, file_stat=item.file_stat,
                 )
-    return results  # type: ignore[return-value]
+    return results
