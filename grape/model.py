@@ -140,7 +140,9 @@ class CLIPModel:
         noise between models; bf16 drifts ~10x more, so fp16 it is."""
         if self.device == "cpu":
             return nullcontext()
-        return torch.autocast(self.device, dtype=torch.float16)
+        # autocast takes the device type: "cuda", not "cuda:1".
+        device_type = torch.device(self.device).type
+        return torch.autocast(device_type, dtype=torch.float16)
 
     def _init_model(
         self,

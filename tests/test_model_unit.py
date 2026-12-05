@@ -589,3 +589,16 @@ def test_cpu_threads_leave_a_quarter_free(monkeypatch, cpus, threads):
         os, "sched_getaffinity", lambda _pid: set(range(cpus)), raising=False,
     )
     assert cpu_threads() == threads
+
+
+def test_autocast_takes_an_indexed_device():
+    """GRAPE_DEVICE=cuda:1 must not break autocast, which wants "cuda"."""
+    import warnings
+    from types import SimpleNamespace
+
+    import grape.model as gm
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")  # "CUDA is not available" on CPU CI
+        ctx = gm.CLIPModel._autocast(SimpleNamespace(device="cuda:1"))
+    assert ctx.device == "cuda"
