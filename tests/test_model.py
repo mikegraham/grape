@@ -328,6 +328,23 @@ def test_open_clip_path_matches_fast_init(clip_model, fixtures_dir, monkeypatch)
     assert float(text_sim[0, 0]) > 0.9999
 
 
+def test_failed_weight_read_falls_back_to_open_clip(
+    clip_model, fixtures_dir, monkeypatch,
+):
+    """A checkpoint the fast read can't load (truncated, or a .bin that
+    weights_only=True rejects) falls back to open_clip's own loader."""
+    import grape.model as gm
+
+    def fail(path):
+        raise RuntimeError("unreadable checkpoint")
+
+    monkeypatch.setattr(gm, "_load_checkpoint", fail)
+    model = gm.CLIPModel(clip_model._model_name, clip_model._pretrained, quiet=True)
+    image = str(fixtures_dir / "dog.jpg")
+    image_sim = model.encode_image(image) @ clip_model.encode_image(image).T
+    assert float(image_sim[0, 0]) > 0.9999
+
+
 def test_hf_tokenizer_loads_from_local_snapshot(monkeypatch, tmp_path):
     """Regression: HFTokenizer given a repo id probes the Hub for config.json
     on every load, and fails hard offline because a 404 is never cached.

@@ -160,8 +160,8 @@ class CLIPModel:
         Slow path: normal open_clip.create_model_and_transforms().
         """
         if weights is not None:
-            self._init_model_fast(open_clip, model_name, pretrained, weights)
-            return
+            if self._init_model_fast(open_clip, model_name, pretrained, weights):
+                return
 
         cached = _cached_weight_path(model_name, pretrained)
         pretrained_ref = cached or pretrained
@@ -184,13 +184,14 @@ class CLIPModel:
         model_name: str,
         pretrained: str,
         weights: Future[dict],
-    ) -> None:
+    ) -> bool:
         """Load model using weights read in the background.
 
         Skips open_clip's download/checkpoint logic by constructing the
         model with load_weights=False and assigning the pre-read tensors.
+        Returns False if the read failed.
         """
-        _init_from_state_dict(
+        return _init_from_state_dict(
             self, open_clip, model_name, pretrained, weights,
         )
 
@@ -698,8 +699,8 @@ def _suppress_open_clip_no_weights_warning():
 # Float16 checkpoints (e.g. EVA02-L-14) are upcast to float32 before
 # assignment, since CPU inference expects float32 inputs.
 #
-# If the checkpoint isn't cached locally, CLIPModel falls back to the
-# normal open_clip path.
+# If the checkpoint isn't cached locally, or reading it fails, CLIPModel
+# falls back to the normal open_clip path.
 
 def _read_weights_in_background(
     model_name: str, pretrained: str,
@@ -773,8 +774,11 @@ def _init_from_state_dict(
     model_name: str,
     pretrained: str,
     weights: Future[dict],
-) -> None:
+) -> bool:
     """Build model on CPU and load the state dict being read in *weights*.
+
+    Returns False, building nothing, if the read failed; the caller then
+    takes open_clip's normal path.
 
     The pretrained config specifies model-specific normalization
     (mean/std) and resize mode.  create_model(load_weights=False)
@@ -807,7 +811,12 @@ def _init_from_state_dict(
     # closing .to(device) a no-op; without it that call raises.
     with torch.device("meta"):
         model = _build("meta")
-    state_dict = weights.result()  # read in the background during the build
+    try:
+        state_dict = weights.result()  # read in the background during the build
+    except Exception as exc:
+        # E.g. a truncated file, or a .bin that weights_only=True rejects.
+        log.debug("fast weight read failed, using open_clip's loader: %r", exc)
+        return False
     # Some checkpoints store weights in float16 (e.g. EVA02-L-14).
     # Convert to float32 before loading so all parameters match the
     # float32 input tensors produced by the image preprocessor.
@@ -830,3 +839,4 @@ def _init_from_state_dict(
     from open_clip.transform import PreprocessCfg, image_transform_v2
     pp_cfg = PreprocessCfg(**model.visual.preprocess_cfg)
     clip.preprocess = image_transform_v2(pp_cfg, is_train=False)
+    return True
