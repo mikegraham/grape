@@ -9,24 +9,24 @@ from types import SimpleNamespace
 import pytest
 
 from grape.model import (
-    _has_cached_weights,
+    _cached_weight_path,
     _suppress_open_clip_no_weights_warning,
     _temporary_env,
     _temporary_hf_hub_offline,
 )
 
 
-def test_has_cached_weights_false_without_hf_repo(monkeypatch):
+def test_cached_weight_path_none_without_hf_repo(monkeypatch):
     monkeypatch.setattr(
         "grape.model._import_open_clip",
         lambda **_kwargs: SimpleNamespace(
             get_pretrained_cfg=lambda *_args, **_kw: {},
         ),
     )
-    assert _has_cached_weights("ViT-B-16", "laion2b_s34b_b88k") is False
+    assert _cached_weight_path("ViT-B-16", "laion2b_s34b_b88k") is None
 
 
-def test_has_cached_weights_true_when_any_file_cached(monkeypatch):
+def test_cached_weight_path_finds_cached_file(monkeypatch):
     monkeypatch.setattr(
         "grape.model._import_open_clip",
         lambda **_kwargs: SimpleNamespace(
@@ -41,7 +41,9 @@ def test_has_cached_weights_true_when_any_file_cached(monkeypatch):
             else None
         ),
     )
-    assert _has_cached_weights("ViT-B-16", "laion2b_s34b_b88k") is True
+    assert _cached_weight_path("ViT-B-16", "laion2b_s34b_b88k") == (
+        "/tmp/cached-model.bin"
+    )
 
 
 def test_temporary_env_sets_and_restores_missing_var(monkeypatch):

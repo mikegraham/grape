@@ -577,11 +577,6 @@ def _requires_transformers(exc: Exception) -> bool:
 
 
 
-def _has_cached_weights(model_name: str, pretrained: str) -> bool:
-    """Return True if this model has local HF weight files cached."""
-    return _cached_weight_path(model_name, pretrained) is not None
-
-
 def _cached_weight_path(model_name: str, pretrained: str) -> str | None:
     """Return a local cached checkpoint path for this model when available."""
     open_clip = _import_open_clip(use_transformers=False)
