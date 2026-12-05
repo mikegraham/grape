@@ -59,8 +59,17 @@ def test_sample_inputs_hash_is_current() -> None:
     ("sample_verbose.txt", "SAMPLE_VERBOSE_ARGS"),
 ])
 def test_text_snapshot_matches_grape_output(snapshot: str, args_attr: str) -> None:
-    """Run grape end-to-end and compare stdout to the saved snapshot."""
+    """Run grape end-to-end and compare stdout to the saved snapshot.
+
+    Only where the default model is already downloaded: CI doesn't fetch
+    its 3.5 GB. test_readme_sample_matches_snapshot runs everywhere.
+    """
+    import grape.model as gm
+
     mod = _load_generator()
+    model_name, pretrained = mod.MODEL.split("/", 1)
+    if gm._cached_weight_path(model_name, pretrained) is None:
+        pytest.skip("default model not downloaded")
     args = getattr(mod, args_attr)
     result = subprocess.run(
         [sys.executable, "-m", "grape", "--no-cache", "--model", mod.MODEL, *args],
@@ -73,4 +82,14 @@ def test_text_snapshot_matches_grape_output(snapshot: str, args_attr: str) -> No
     assert actual == expected, (
         f"docs/{snapshot} is out of date.\n"
         f"Regenerate: python docs/generate_screenshots.py"
+    )
+
+
+def test_readme_sample_matches_snapshot() -> None:
+    """The README's opening example is docs/sample_scores.txt."""
+    readme = (REPO / "README.md").read_text()
+    command = "$ grape -R -s -n 5 --keywords dog tests/fixtures\n"
+    sample = (DOCS / "sample_scores.txt").read_text()
+    assert command + sample + "```" in readme, (
+        "README's sample output differs from docs/sample_scores.txt"
     )

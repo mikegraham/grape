@@ -17,15 +17,19 @@ Requirements: playwright (with firefox installed).
 """
 
 import hashlib
+import os
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
 
+from grape.cli import DEFAULT_MODEL
+
 REPO = Path(__file__).resolve().parent.parent
 FIXTURES = REPO / "tests" / "fixtures"
 DOCS = REPO / "docs"
-MODEL = "ViT-B-32/laion2b_s34b_b79k"
+# The samples show what a plain `grape` run prints.
+MODEL = DEFAULT_MODEL
 
 # Repo-relative fixture path here (subprocess runs with cwd=REPO) so the
 # hash is reproducible across machines.
@@ -73,6 +77,8 @@ def _run_grape(args: list[str]) -> str:
     result = subprocess.run(
         [sys.executable, "-m", "grape", "--no-cache", "--model", MODEL, *args],
         capture_output=True, text=True, check=True, cwd=REPO,
+        # Snapshots are CPU fp32 output; GPU fp16 can flip a third decimal.
+        env={**os.environ, "GRAPE_DEVICE": "cpu"},
     )
     return result.stdout
 
