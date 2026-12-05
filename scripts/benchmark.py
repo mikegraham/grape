@@ -46,11 +46,17 @@ def _grape(args: list[str], cache: Path | None) -> list[str]:
 
 
 def _run(argv: list[str]) -> float:
-    """Run a subprocess once; return wall-clock seconds."""
+    """Run a subprocess once; return wall-clock seconds.
+
+    Exit 2 is expected too: tests/fixtures holds a truncated JPEG on
+    purpose, which grape reports as an error until it is cached.
+    """
     t0 = time.perf_counter()
-    subprocess.run(
-        argv, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    result = subprocess.run(
+        argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )
+    if result.returncode not in (0, 2):
+        raise subprocess.CalledProcessError(result.returncode, argv)
     return time.perf_counter() - t0
 
 
@@ -101,10 +107,7 @@ def case_warm_small(workdir: Path) -> tuple[str, list[list[str]]]:
     """Warm cache, ~14 fixture images, 1 keyword. The hot path."""
     cache = workdir / "warm-small.db"
     # Pre-populate the cache before timing.
-    subprocess.run(
-        _grape(["-R", "-k", "cat", str(FIXTURES)], cache),
-        check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-    )
+    _run(_grape(["-R", "-k", "cat", str(FIXTURES)], cache))
     return ("warm small (14 hits, 1 kw)",
             [_grape(["-R", "-k", "cat", str(FIXTURES)], cache)])
 
@@ -113,10 +116,7 @@ def case_warm_large(workdir: Path) -> tuple[str, list[list[str]]]:
     """Warm cache, ~140 images, 1 keyword. Tests cache lookup at scale."""
     large = _build_large_dir(workdir)
     cache = workdir / "warm-large.db"
-    subprocess.run(
-        _grape(["-R", "-k", "cat", str(large)], cache),
-        check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-    )
+    _run(_grape(["-R", "-k", "cat", str(large)], cache))
     return ("warm large (140 hits, 1 kw)",
             [_grape(["-R", "-k", "cat", str(large)], cache)])
 
@@ -127,10 +127,7 @@ def case_warm_8kw(workdir: Path) -> tuple[str, list[list[str]]]:
     cache = workdir / "warm-8kw.db"
     keywords = "cat,dog,beach,city,forest,food,car,plane"
     # Pre-populate both image and text caches.
-    subprocess.run(
-        _grape(["-R", "-k", keywords, str(large)], cache),
-        check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-    )
+    _run(_grape(["-R", "-k", keywords, str(large)], cache))
     return ("warm large + 8 kw (text cache hot)",
             [_grape(["-R", "-k", keywords, str(large)], cache)])
 

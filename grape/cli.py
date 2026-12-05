@@ -8,8 +8,9 @@ import shlex
 import signal
 import sys
 import threading
+import traceback
 import types
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_EXCEPTION, Future, ThreadPoolExecutor, wait
 from contextlib import AbstractContextManager, closing, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
@@ -144,7 +145,7 @@ def _get_webview() -> Any:
 
 
 class GrapeError(Exception):
-    """User-facing failure: printed as ``grape: <message>`` with exit 1."""
+    """User-facing failure: printed as ``grape: <message>`` with exit 2."""
 
 
 def _os_reason(e: OSError) -> str:
@@ -589,20 +590,37 @@ def _expand_stdin_paths(path_args: list[str]) -> list[str]:
     return expanded
 
 
+def _check_paths(path_args: list[str]) -> None:
+    """Fail on a missing search path before any model work starts.
+
+    Checks command-line paths only; _scan_files reports missing paths
+    read from stdin ('-'), so a long list isn't stat'd twice.
+    """
+    for p in path_args:
+        if p == "-":
+            continue
+        if os.path.isfile(p) or os.path.isdir(p):
+            continue
+        if os.path.exists(p):  # a FIFO or device, say
+            raise GrapeError(f"{p}: Not a regular file or directory")
+        raise GrapeError(f"{p}: No such file or directory")
+
+
 def _scan_files(
     path_args: list[str],
     recursive: bool,
     cache: "EmbeddingCache | None",
-) -> tuple[list[ImageRecord], ScanReport]:
+    report: "ScanReport",
+) -> list[ImageRecord]:
     """List candidate image files from CLI paths, opening none of them.
 
     Every file is a candidate except those the cache records as not
     images; _score_all decodes each new one, and a file that fails to
     decode is skipped and recorded in not_images for the next scan.
+    A bad path is reported, noted in *report*, and skipped.
     """
     not_image_hits = cache.not_image_index() if cache is not None else None
     items: list[ImageRecord] = []
-    error_message: str | None = None
 
     for p in path_args:
         # Use os.path here, not pathlib: pathlib normalizes "./" away,
@@ -618,6 +636,7 @@ def _scan_files(
         if os.path.isdir(p):
             if not recursive:
                 print(f"grape: {p}: Is a directory", file=sys.stderr)
+                report.had_error = True
                 continue
             log.debug("scanning %s ...", p)
             items.extend(iter_image_records(
@@ -627,30 +646,28 @@ def _scan_files(
                 not_image_hits=not_image_hits,
             ))
             continue
-        error_message = f"grape: {p}: No such file or directory"
-        break
+        # Read from stdin, or removed since _check_paths: skip it.
+        print(f"grape: {p}: No such file or directory", file=sys.stderr)
+        report.had_error = True
 
     log.debug("scan_files: %d candidate files", len(items))
-    return items, ScanReport(
-        image_count=len(items), error_message=error_message,
-    )
+    return items
 
 
 def _prepare_cached_embeddings(
-    scan_result: tuple[list[ImageRecord], ScanReport],
+    items: list[ImageRecord],
     cache_context: tuple[str | None, EmbeddingIndex | None],
     cached_only: bool = False,
 ) -> tuple[
     NDArray[np.float32] | None, list[int],
-    list[ImageRecord], list[ImageRecord], ScanReport,
+    list[ImageRecord], list[ImageRecord],
 ]:
     """Split scanned images into cached/uncached.
 
     Returns (cache matrix | None, matrix row of each cached item,
-    cached_items, uncached_items, scan_done).
+    cached_items, uncached_items).
     """
     _model_id, cached_index = cache_context
-    items, scan_done = scan_result
 
     cached_items: list[ImageRecord] = []
     cached_rows: list[int] = []
@@ -679,29 +696,32 @@ def _prepare_cached_embeddings(
         cached_index.matrix
         if cached_index is not None and cached_rows else None
     )
-    return image_emb, cached_rows, cached_items, uncached_items, scan_done
+    return image_emb, cached_rows, cached_items, uncached_items
 
 
 def _score_all(
     prepared: tuple[
         NDArray[np.float32] | None, list[int],
-        list[ImageRecord], list[ImageRecord], ScanReport,
+        list[ImageRecord], list[ImageRecord],
     ],
     model: _LazyModel,
     get_query: Callable[[], NDArray[np.float32]],
     cache: EmbeddingCache | None,
+    report: "ScanReport",
     quiet: bool,
     verbose: bool,
-) -> tuple[ScoreTable, ScanReport]:
+) -> ScoreTable:
     """Compute every scanned image's similarity to each query embedding.
 
     *get_query* is only called once the new images are encoded, so image
-    encoding doesn't wait for the keywords to be encoded.
+    encoding doesn't wait for the keywords to be encoded. Unreadable and
+    broken images are reported (even with -q), noted in *report*, and
+    skipped.
     """
 
     from grape.search import ENCODE_BATCH_SIZE, _encode_and_cache
 
-    image_emb, cached_rows, cached_items, uncached_items, scan_done = prepared
+    image_emb, cached_rows, cached_items, uncached_items = prepared
 
     paths = [item.path for item in cached_items]
     new_embs: list[NDArray[np.float32]] = []
@@ -739,18 +759,19 @@ def _score_all(
                     if isinstance(img_emb, OSError) and img_emb.errno is not None:
                         # Unreadable (permissions, deleted mid-run): skip it
                         # but don't record it, so a later run tries again.
-                        if not quiet:
-                            tqdm.write(f"grape: {item.path}: {_os_reason(img_emb)}",
-                                       file=sys.stderr)
+                        tqdm.write(f"grape: {item.path}: {_os_reason(img_emb)}",
+                                   file=sys.stderr)
+                        report.had_error = True
                         continue
                     if isinstance(img_emb, (OSError, SyntaxError)):
                         # Files that aren't images at all (videos, sidecars,
                         # documents) are normal in a photo folder: -v only.
                         if isinstance(img_emb, UnidentifiedImageError):
                             log.debug("not an image: %s", item.path)
-                        elif not quiet:
+                        else:
                             tqdm.write(f"  skipping {item.path}: {img_emb}",
                                        file=sys.stderr)
+                            report.had_error = True
                         # Record as not-image so future scans skip this file.
                         if cache is not None:
                             cache.put_not_image(
@@ -774,11 +795,11 @@ def _score_all(
         sims.append((image_emb @ query_emb.T)[cached_rows])
     if new_embs:
         sims.append(np.vstack(new_embs) @ query_emb.T)
-    return ScoreTable(paths=paths, sims=np.vstack(sims)), scan_done
+    return ScoreTable(paths=paths, sims=np.vstack(sims))
 
 
 def _filter_and_sort(
-    score_result: tuple[ScoreTable, ScanReport],
+    table: ScoreTable,
     keywords: list[str],
     exclude_keywords: list[str],
     like_paths: list[str],
@@ -786,21 +807,10 @@ def _filter_and_sort(
     top: int | None,
     quiet: bool,
 ) -> Ranking:
-    """Rank, apply threshold and top-N, and validate scan status.
+    """Rank, and apply threshold and top-N.
 
     Runs on the main thread after the executor finishes.
     """
-
-    table, scan_done = score_result
-
-    if scan_done.error_message:
-        print(scan_done.error_message, file=sys.stderr)
-        sys.exit(1)
-    if not table.paths:
-        # Checked after encoding: the scan lists candidates, and only
-        # decoding shows which files are images.
-        print("grape: no images found", file=sys.stderr)
-        sys.exit(1)
 
     if not quiet:
         n = len(table.paths)
@@ -911,8 +921,12 @@ def _emit(
 
 @dataclass
 class ScanReport:
-    image_count: int
-    error_message: str | None = None
+    """Non-fatal errors seen by the scan and scoring, for the exit status.
+
+    _scan_files writes it, then _score_all, which waits for the scan's
+    result, so the writes never overlap and need no lock.
+    """
+    had_error: bool = False
 
 
 @dataclass
@@ -1369,6 +1383,7 @@ def _run_pipeline(
     pretrained: str,
     prompt_templates: list[str],
     cache: "EmbeddingCache | None",
+    report: ScanReport,
     cached_only: bool,
     quiet: bool,
     path_args: list[str],
@@ -1379,8 +1394,11 @@ def _run_pipeline(
     verbose: bool,
     print0: bool,
     view: bool,
-) -> None:
-    """Run the full CLI pipeline on a small ThreadPoolExecutor."""
+) -> int:
+    """Run the full CLI pipeline on a small ThreadPoolExecutor.
+
+    Returns the number of results output (or displayed, for --view).
+    """
     # Cheap usage errors first, before any thread or model starts.
     like_records = _like_records(like_paths)
     # Each dependent task is wrapped in a closure that calls .result()
@@ -1389,13 +1407,14 @@ def _run_pipeline(
     # cache index + scan, query encoding and scoring branches;
     # higher counts left idle threads competing during the encode loop
     # and added ~9% to cold-large wall time.
-    with ThreadPoolExecutor(max_workers=4, thread_name_prefix="grape") as ex:
+    ex = ThreadPoolExecutor(max_workers=4, thread_name_prefix="grape")
+    try:
         # Two independent roots, started in parallel.
         f_model = ex.submit(_load_model, model_name, pretrained, quiet, cache)
         f_cache_ctx = ex.submit(
             _resolve_and_index_cache, model_name, pretrained, cache,
         )
-        f_scan = ex.submit(_scan_files, path_args, recursive, cache)
+        f_scan = ex.submit(_scan_files, path_args, recursive, cache, report)
 
         # vstack of cached embeddings; overlaps with model load + encoding.
         f_prepared = ex.submit(
@@ -1432,18 +1451,35 @@ def _run_pipeline(
         f_score = ex.submit(
             lambda: _score_all(
                 f_prepared.result(), f_model.result(), f_query.result,
-                cache, quiet, verbose,
+                cache, report, quiet, verbose,
             ),
         )
-        score_result_value = f_score.result()
+        # _score_all asks for the query only after encoding every new
+        # image, so watch f_query too: a failed keyword encode ends the
+        # run now, not after the whole library is encoded.
+        watched: list[Future[Any]] = [f_query, f_score]
+        wait(watched, return_when=FIRST_EXCEPTION)
+        if f_query.done():
+            f_query.result()  # raises its error, if any
+        table = f_score.result()
+    finally:
+        # After a failure, don't wait for the remaining work; run()
+        # exits without joining the threads.
+        ex.shutdown(wait=False, cancel_futures=True)
+
+    if not table.paths:
+        # Checked after encoding: the scan lists candidates, and only
+        # decoding shows which files are images.
+        print("grape: no images found", file=sys.stderr)
+        return 0
 
     # Post-processing and output run on the main thread (pywebview
     # requires it, and stdout is cleaner without thread interleaving).
     ranking = _filter_and_sort(
-        score_result_value, keywords, exclude_keywords, like_paths,
+        table, keywords, exclude_keywords, like_paths,
         threshold, top, quiet,
     )
-    _emit(
+    return _emit(
         ranking, keywords, exclude_keywords, like_paths,
         scores, verbose, print0, view, quiet,
     )
@@ -1514,7 +1550,12 @@ def _stub_imports_HACK() -> None:
     stub("torch._dynamo", disable=disable, utils=sys.modules["torch._dynamo.utils"])
 
 
-def main() -> None:
+def main() -> int:
+    """Run grape; return the exit status, as grep does.
+
+    0: something matched. 1: nothing matched. 2: an error, even if
+    some results were printed.
+    """
     _stub_imports_HACK()
     parser = _build_parser()
 
@@ -1542,6 +1583,13 @@ def main() -> None:
     if args.top is not None and args.top < 1:
         parser.error("-n/--top must be at least 1")
 
+    # Before opening the cache: a mistyped path shouldn't create or touch it.
+    try:
+        _check_paths(args.path)
+    except GrapeError as e:
+        print(f"grape: {e}", file=sys.stderr)
+        return 2
+
     # Open cache before scanning so iter_image_records can skip files
     # already known not to be images.
     cache_cm: AbstractContextManager[EmbeddingCache | None]
@@ -1562,7 +1610,7 @@ def main() -> None:
                 cache_cm = nullcontext()
             else:
                 print(f"grape: cannot open cache {args.cache}: {e}", file=sys.stderr)
-                sys.exit(1)
+                return 2
         except sqlite3.DatabaseError as e:
             if is_default_cache:
                 print(f"grape: cache disabled: {args.cache}: {e}", file=sys.stderr)
@@ -1573,7 +1621,7 @@ def main() -> None:
                     f"grape: delete it and retry",
                     file=sys.stderr,
                 )
-                sys.exit(1)
+                return 2
         except OSError as e:
             # makedirs of the default cache parent failed.
             print(f"grape: cache disabled: {args.cache}: {e}", file=sys.stderr)
@@ -1581,9 +1629,10 @@ def main() -> None:
     else:
         cache_cm = nullcontext()
 
+    report = ScanReport()
     with cache_cm as cache:
         try:
-            _run_pipeline(
+            n_shown = _run_pipeline(
                 score_keywords=score_keywords,
                 keywords=keywords,
                 exclude_keywords=exclude_keywords,
@@ -1592,6 +1641,7 @@ def main() -> None:
                 pretrained=pretrained,
                 prompt_templates=prompt_templates,
                 cache=cache,
+                report=report,
                 cached_only=args.cached_only,
                 quiet=args.quiet,
                 path_args=_expand_stdin_paths(args.path),
@@ -1606,7 +1656,13 @@ def main() -> None:
         except GrapeError as e:
             # From the main thread, or an executor worker via .result().
             print(f"grape: {e}", file=sys.stderr)
-            sys.exit(1)
+            return 2
+
+    if report.had_error:
+        return 2
+    if n_shown == 0:
+        return 1
+    return 0
 
 
 def run() -> None:
@@ -1614,11 +1670,32 @@ def run() -> None:
 
     Tearing down torch and open_clip takes ~1s after a run that loaded the
     model (~20ms on a cached run), and nothing left needs it. os._exit
-    skips buffered-output flushing too, so flush first.
+    skips buffered-output flushing too, so flush stdout first. Every
+    exit goes this way, errors included: a normal exit would wait for the
+    pipeline's worker threads, which may still be encoding the library.
     """
-    main()
-    sys.stdout.flush()
+    try:
+        try:
+            status = main()
+        finally:
+            # Inside the outer try: the reader may close before this flush.
+            sys.stdout.flush()
+    except SystemExit as e:
+        # Same statuses as a normal SystemExit exit.
+        if e.code is None:
+            status = 0
+        elif isinstance(e.code, int):
+            status = e.code
+        else:
+            print(e.code, file=sys.stderr)
+            status = 1
+    except BrokenPipeError:
+        # The reader went away (`grape ... | head`).
+        status = 1
+    except BaseException:
+        traceback.print_exc()
+        status = 2
     sys.stderr.flush()
-    os._exit(0)
+    os._exit(status)
 
 

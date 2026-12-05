@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - Keywords are matched as written by default, instead of averaged over several prompt templates: as good on photo retrieval in our tests, and a new keyword encodes much faster. Keyword scores change slightly.
 - A search for a new keyword over photos grape has already indexed takes ~1 s instead of ~5 s with the default model: grape encodes the keyword without loading torch.
+- Exit codes now match grep's: 0 when something matched, 1 when nothing did, 2 on an error (results are still printed). Errors about skipped files show even with `-q`.
 
 ## [0.6.1] - 2026-11-24
 
