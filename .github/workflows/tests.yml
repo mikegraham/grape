@@ -4,6 +4,11 @@ on:
   push:
     branches: [master]
   pull_request:
+  # Weekly, so drift in the open dependency ranges shows up without a PR.
+  schedule:
+    - cron: '0 6 * * 1'
+  # Lets publish.yml run the tests before publishing.
+  workflow_call:
 
 jobs:
   test:

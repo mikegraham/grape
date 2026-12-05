@@ -7,9 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `--view`: Ctrl+F finds text (file names) in the page.
+
 ### Changed
 - Keywords are matched as written by default, instead of averaged over several prompt templates: as good on photo retrieval in our tests, and a new keyword encodes much faster. Keyword scores change slightly.
 - A search for a new keyword over photos grape has already indexed takes ~1 s instead of ~5 s with the default model: grape encodes the keyword without loading torch.
+
+## [0.6.1] - 2026-11-24
+
+### Fixed
+- With open_clip 4, loading the model took ~3 s longer than it should: grape's startup shortcut for importing open_clip failed and fell back to a full import.
 
 ## [0.6.0] - 2026-11-20
 

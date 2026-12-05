@@ -56,7 +56,11 @@ def text_encoder(model_name: str, model_id: str) -> TextEncoder | None:
     weights = hf_cache.cached_weight_file(hf_hub, commit) if commit else None
     if weights is None or weights.suffix != ".safetensors":
         return None
-    tensors = _open_safetensors(str(weights))
+    try:
+        tensors = _open_safetensors(str(weights))
+    except (OSError, ValueError) as e:  # removed meanwhile, or not readable
+        log.debug("textfast: can't read %s: %s", weights, e)
+        return None
     # A tensor that's missing, or in a dtype NumPy can't read (BF16): torch.
     for name in _weight_names(text_cfg["layers"]):
         if name not in tensors:

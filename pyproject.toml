@@ -46,8 +46,6 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-# Compatibility alias: view deps are now installed by default.
-view = []
 dev = [
     "pytest>=7.0",
     "pytest-cov>=4.0",

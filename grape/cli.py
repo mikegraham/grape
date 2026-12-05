@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import argparse
 import faulthandler
-import importlib.util
 import logging
 import os
 import shlex
@@ -20,7 +19,7 @@ from typing import TYPE_CHECKING, Any
 # for a ~4ms matmul. It reads this only at load, so set it just for numpy.
 _blas_threads = os.environ.get("OPENBLAS_NUM_THREADS")
 os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
-import numpy  # noqa: E402, F401, ICN001
+import numpy as np  # noqa: E402
 
 if _blas_threads is None:
     del os.environ["OPENBLAS_NUM_THREADS"]
@@ -36,7 +35,6 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
     import jinja2
-    import numpy as np
     from numpy.typing import NDArray
 
     from grape.cache import EmbeddingCache, EmbeddingIndex
@@ -86,9 +84,11 @@ _HTML_TEMPLATE_TEXT = """
     .result img { cursor: pointer; }
     .result.selected img { outline: 4px solid #2a7ae2; outline-offset: -4px; }
     .pick { margin: 0; }
+    #find { position: fixed; top: 8px; right: 8px; z-index: 1; }
   </style>
 </head>
 <body>
+  <input id="find" type="search" placeholder="Find" hidden>
   <p class="meta">{{ count }} image(s) for {{ keywords }}</p>
   {% for row in rows %}
   <div class="result" data-path="{{ row.path_text }}">
@@ -112,6 +112,22 @@ _HTML_TEMPLATE_TEXT = """
       const paths = [...document.querySelectorAll(".result.selected")]
         .map((r) => r.dataset.path);
       if (window.pywebview) window.pywebview.api.set_selected(paths);
+    });
+
+    // Ctrl+F: the window has no find bar of its own on Linux or macOS.
+    // Enter finds the next match (Shift+Enter the previous), Esc closes.
+    const find = document.getElementById("find");
+    document.addEventListener("keydown", (e) => {
+      if ((e.ctrlKey || e.metaKey) && e.key === "f") {
+        e.preventDefault();
+        find.hidden = false;
+        find.select();
+      } else if (e.key === "Escape") {
+        find.hidden = true;
+      }
+    });
+    find.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") window.find(find.value, false, e.shiftKey, true);
     });
   </script>
 </body>
@@ -276,7 +292,6 @@ def _encode_keywords(
     keyword over an indexed library then never imports torch. Otherwise
     torch loads for the images anyway, and encodes the text too.
     """
-    import numpy as np
 
     model_id = cache_context[0] if cache_context else None
 
@@ -341,7 +356,7 @@ def _encode_keywords(
             cache.put_text_embeddings(model_id, new_pairs)
 
     # Reassemble per-keyword embeddings: average across templates,
-    # then L2-normalize (same logic as _encode_keyword_embeddings).
+    # then L2-normalize.
     n_templates = len(prompt_templates)
     keyword_embs: list[NDArray[np.float32]] = []
     for kw in score_keywords:
@@ -404,7 +419,6 @@ def _encode_like_images(
     A reference PIL can't decode is a hard error (``GrapeError``), for
     the same reason _like_records rejects a missing one.
     """
-    import numpy as np
     model_id, _index = cache_context
     embeddings = []
     for record in like_records:
@@ -430,7 +444,7 @@ def _encode_like_images(
             raise GrapeError(f"{p}: {_os_reason(e)}") from e
         if cache is not None:
             # The model is loaded now, so use its real id like
-            # _get_embedding does, not the cheap cached one.
+            # _encode_and_cache does, not the cheap cached one.
             cache.put(
                 p, model.model_id(), emb,
                 path_key=record.path_key, file_stat=record.file_stat,
@@ -444,7 +458,6 @@ def _combine_query_embeddings(
     like_emb: NDArray[np.float32] | None,
 ) -> NDArray[np.float32]:
     """Stack text and --like image query embeddings into one matrix."""
-    import numpy as np
     parts = [e for e in (text_emb, like_emb) if e is not None]
     return np.vstack(parts)
 
@@ -685,9 +698,8 @@ def _score_all(
     *get_query* is only called once the new images are encoded, so image
     encoding doesn't wait for the keywords to be encoded.
     """
-    import numpy as np
 
-    from grape.search import ENCODE_BATCH_SIZE, _get_embeddings
+    from grape.search import ENCODE_BATCH_SIZE, _encode_and_cache
 
     image_emb, cached_rows, cached_items, uncached_items, scan_done = prepared
 
@@ -722,7 +734,7 @@ def _score_all(
             with cache.deferred_commits() if cache is not None else nullcontext():
                 # Key by the scan's stat: if the file changes mid-encode, the
                 # next run re-encodes instead of trusting a stale embedding.
-                embeddings = _get_embeddings(model, chunk, cache)
+                embeddings = _encode_and_cache(model, chunk, cache)
                 for item, img_emb in zip(chunk, embeddings, strict=True):
                     if isinstance(img_emb, OSError) and img_emb.errno is not None:
                         # Unreadable (permissions, deleted mid-run): skip it
@@ -778,7 +790,6 @@ def _filter_and_sort(
 
     Runs on the main thread after the executor finishes.
     """
-    import numpy as np
 
     table, scan_done = score_result
 
@@ -821,7 +832,6 @@ def _scored_images(
     like_paths: list[str],
 ) -> list[ScoredImage]:
     """Per-query score breakdown of each ranked image, for -s/-v/--view."""
-    import numpy as np
 
     table = ranking.table
     labels = keywords + [f"not:{kw}" for kw in exclude_keywords]
@@ -991,7 +1001,6 @@ def _combined_scores(
 
     Columns of ``sims`` are ordered as in ``ScoreTable``.
     """
-    import numpy as np
 
     sims64 = sims.astype(np.float64)
     exclude = slice(n_include, n_include + n_exclude)
@@ -1076,6 +1085,8 @@ def _show_in_webview(html_doc: str, verbose: bool = False) -> list[str]:
         # context menu (Copy Image, Save As) -- all backends hardcode the
         # coupling. OPEN_DEVTOOLS_IN_DEBUG=False keeps the inspector hidden.
         webview.settings["OPEN_DEVTOOLS_IN_DEBUG"] = False
+        # Right-click > Save Image As is a download, off by default.
+        webview.settings["ALLOW_DOWNLOADS"] = True
         webview.create_window(
             "grape results",
             url=html_path.as_uri(),
@@ -1130,7 +1141,9 @@ def _user_cache_dir() -> str:
     """
     if sys.platform.startswith("linux"):
         base = os.environ.get("XDG_CACHE_HOME", "").strip()
-        return os.path.join(base or os.path.expanduser("~/.cache"), "grape")
+        if not base:  # unset or empty
+            base = os.path.expanduser("~/.cache")
+        return os.path.join(base, "grape")
     from platformdirs import user_cache_dir
     return user_cache_dir("grape")
 
@@ -1238,20 +1251,15 @@ def _build_parser() -> argparse.ArgumentParser:
         help="NUL after each path instead of newline; paths unquoted"
              " (works with -s/-v like grep -Z, and with --view)",
     )
-    _has_view_deps = (
-        importlib.util.find_spec("webview") is not None
-        and importlib.util.find_spec("jinja2") is not None
+    parser.add_argument(
+        "--view",
+        action="store_true",
+        help="open results in a graphical window"
+             " (HTML grid with thumbnails); click images to select"
+             " them, and their paths are printed when the window"
+             " closes, shell-quoted on one line (NUL-terminated with"
+             " -print0)",
     )
-    if _has_view_deps:
-        parser.add_argument(
-            "--view",
-            action="store_true",
-            help="open results in a graphical window"
-                 " (HTML grid with thumbnails); click images to select"
-                 " them, and their paths are printed when the window"
-                 " closes, shell-quoted on one line (NUL-terminated with"
-                 " -print0)",
-        )
 
     # -- Configuration -------------------------------------------------------
     default_cache = os.path.join(_user_cache_dir(), "embeddings.db")
@@ -1271,8 +1279,8 @@ def _build_parser() -> argparse.ArgumentParser:
         "--cached-only",
         action="store_true",
         default=False,
-        help="skip images with no cached embedding (never loads the model"
-             " to encode images)",
+        help="search only the images already in the cache (--like images"
+             " are still encoded)",
     )
     parser.add_argument(
         "--model",
@@ -1534,7 +1542,7 @@ def main() -> None:
     if args.top is not None and args.top < 1:
         parser.error("-n/--top must be at least 1")
 
-    # Open cache before scanning so find_images can skip files
+    # Open cache before scanning so iter_image_records can skip files
     # already known not to be images.
     cache_cm: AbstractContextManager[EmbeddingCache | None]
     if not args.no_cache:
@@ -1593,7 +1601,7 @@ def main() -> None:
                 scores=args.scores,
                 verbose=args.verbose,
                 print0=args.print0,
-                view=getattr(args, "view", False),
+                view=args.view,
             )
         except GrapeError as e:
             # From the main thread, or an executor worker via .result().

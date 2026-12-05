@@ -9,24 +9,22 @@ from types import SimpleNamespace
 import pytest
 
 from grape.model import (
-    _has_cached_weights,
+    _cached_weight_path,
     _suppress_open_clip_no_weights_warning,
-    _temporary_env,
-    _temporary_hf_hub_offline,
 )
 
 
-def test_has_cached_weights_false_without_hf_repo(monkeypatch):
+def test_cached_weight_path_none_without_hf_repo(monkeypatch):
     monkeypatch.setattr(
         "grape.model._import_open_clip",
         lambda **_kwargs: SimpleNamespace(
             get_pretrained_cfg=lambda *_args, **_kw: {},
         ),
     )
-    assert _has_cached_weights("ViT-B-16", "laion2b_s34b_b88k") is False
+    assert _cached_weight_path("ViT-B-16", "laion2b_s34b_b88k") is None
 
 
-def test_has_cached_weights_true_when_any_file_cached(monkeypatch):
+def test_cached_weight_path_finds_cached_file(monkeypatch):
     monkeypatch.setattr(
         "grape.model._import_open_clip",
         lambda **_kwargs: SimpleNamespace(
@@ -41,28 +39,9 @@ def test_has_cached_weights_true_when_any_file_cached(monkeypatch):
             else None
         ),
     )
-    assert _has_cached_weights("ViT-B-16", "laion2b_s34b_b88k") is True
-
-
-def test_temporary_env_sets_and_restores_missing_var(monkeypatch):
-    monkeypatch.delenv("GRAPE_TEST_ENV", raising=False)
-    with _temporary_env("GRAPE_TEST_ENV", "new"):
-        assert os.environ["GRAPE_TEST_ENV"] == "new"
-    assert "GRAPE_TEST_ENV" not in os.environ
-
-
-def test_temporary_env_restores_existing_var(monkeypatch):
-    monkeypatch.setenv("GRAPE_TEST_ENV", "old")
-    with _temporary_env("GRAPE_TEST_ENV", "new"):
-        assert os.environ["GRAPE_TEST_ENV"] == "new"
-    assert os.environ["GRAPE_TEST_ENV"] == "old"
-
-
-def test_temporary_hf_hub_offline_sets_and_restores(monkeypatch):
-    monkeypatch.setenv("HF_HUB_OFFLINE", "0")
-    with _temporary_hf_hub_offline():
-        assert os.environ["HF_HUB_OFFLINE"] == "1"
-    assert os.environ["HF_HUB_OFFLINE"] == "0"
+    assert _cached_weight_path("ViT-B-16", "laion2b_s34b_b88k") == (
+        "/tmp/cached-model.bin"
+    )
 
 
 # --- _suppress_open_clip_no_weights_warning ---
@@ -589,3 +568,19 @@ def test_cpu_threads_leave_a_quarter_free(monkeypatch, cpus, threads):
         os, "sched_getaffinity", lambda _pid: set(range(cpus)), raising=False,
     )
     assert cpu_threads() == threads
+
+
+def test_autocast_takes_an_indexed_device():
+    """GRAPE_DEVICE=cuda:1 must not break autocast, which wants "cuda"."""
+    import contextlib
+    import warnings
+    from types import SimpleNamespace
+
+    import grape.model as gm
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")  # "CUDA is not available" on CPU CI
+        ctx = gm.CLIPModel._autocast(SimpleNamespace(device="cuda:1"))
+    assert ctx.device == "cuda"
+    cpu = gm.CLIPModel._autocast(SimpleNamespace(device="cpu:0"))
+    assert isinstance(cpu, contextlib.nullcontext)
