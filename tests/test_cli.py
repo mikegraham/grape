@@ -2014,7 +2014,7 @@ def test_keyword_error_does_not_wait_for_image_encoding(tmp_path, monkeypatch):
     Image.new("RGB", (2, 2)).save(image, format="JPEG")
     _stub_pipeline(monkeypatch)
 
-    def _failing_encode_keywords(*_a):
+    def _failing_encode_keywords(*_args, **_kwargs):
         raise GrapeError("keyword encode failed")
 
     release = threading.Event()
