@@ -512,6 +512,26 @@ def test_module_entry_point_flushes_before_fast_exit(tmp_path):
     assert out.stdout == f"{_shell_quote(str(image))}\n"
 
 
+def test_closed_stdout_pipe_exits_quietly():
+    """`grape ... | head` exits 1 with no BrokenPipeError traceback."""
+    import subprocess
+    import sys
+
+    code = (
+        "import sys, grape.cli as c;"
+        "c.main = lambda: sys.stdout.write('x\\n' * 1_000_000);"
+        "c.run()"
+    )
+    proc = subprocess.Popen(
+        [sys.executable, "-c", code],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    assert proc.stdout.readline() == "x\n"
+    proc.stdout.close()
+    assert proc.stderr.read() == ""
+    assert proc.wait() == 1
+
+
 # --- error paths ---
 
 def test_nonexistent_path_errors(monkeypatch):

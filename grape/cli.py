@@ -1604,6 +1604,12 @@ def run() -> None:
         if not isinstance(e.code, int):
             raise
         status = e.code
+    except BrokenPipeError:
+        # The reader went away (`grape ... | head`). Point stdout at
+        # devnull so the flush below doesn't fail too.
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        os.dup2(devnull, sys.stdout.fileno())
+        status = 1
     sys.stdout.flush()
     sys.stderr.flush()
     os._exit(status)
