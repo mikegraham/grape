@@ -3,6 +3,7 @@ from pathlib import Path
 import pytest
 
 import grape.cli
+import grape.model
 
 FIXTURES_DIR = Path(__file__).parent / "fixtures"
 
@@ -13,6 +14,13 @@ def _no_user_cache(tmp_path_factory, monkeypatch):
     (Not in tmp_path: tests scan that for images.)"""
     cache_dir = str(tmp_path_factory.mktemp("user-cache"))
     monkeypatch.setattr(grape.cli, "_user_cache_dir", lambda: cache_dir)
+
+
+@pytest.fixture(autouse=True)
+def _drop_import_stubs():
+    """Remove the stubs an in-process main() leaves in sys.modules."""
+    yield
+    grape.model._drop_stubs(*grape.model._STUBBED)
 
 
 @pytest.fixture
