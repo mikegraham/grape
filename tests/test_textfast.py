@@ -10,6 +10,7 @@ import textwrap
 import numpy as np
 import pytest
 
+import grape.cli as cli
 from grape import textfast
 
 # A small SigLIP 2-style text tower: the shape keys of a real SigLIP 2
@@ -100,18 +101,17 @@ def test_cli_encodes_keywords_without_importing_torch(tmp_path):
 
         textfast.text_encoder = text_encoder
 
-        class Cache:
-            def get_model_id(self, model_name, pretrained):
-                return "org/tiny@abc"
-
-        model = cli._LazyModel("tiny", "test", quiet=True, cache=Cache())
-        emb = model.encode_texts(["a photo of a dog", "sunset"])
-        print(emb.shape, model.model_id(), "torch" in sys.modules)
+        model = cli._LazyModel("tiny", "test", quiet=True)
+        emb = cli._encode_keywords(
+            model, ["a photo of a dog", "sunset"], ["{{}}"],
+            ("org/tiny@abc", None), cache=None, images_to_encode=False,
+        )
+        print(emb.shape, "torch" in sys.modules)
     """)
     out = subprocess.run(
         [sys.executable, "-c", script], capture_output=True, text=True, check=True,
     )
-    assert out.stdout.split() == ["(2,", "16)", "org/tiny@abc", "False"]
+    assert out.stdout.split() == ["(2,", "16)", "False"]
 
 
 @pytest.mark.parametrize("dtype", ["float16", "bfloat16"])
@@ -138,26 +138,30 @@ def test_no_encoder_without_a_cached_checkpoint(model_id):
     assert textfast.text_encoder("ViT-B-32-SigLIP2-256", model_id) is None
 
 
-def test_many_prompts_go_to_torch(monkeypatch):
-    """Past FAST_TEXT_MAX_PROMPTS, loading torch is faster than NumPy."""
-    import grape.cli as cli
-
+@pytest.mark.parametrize("n_prompts, images_to_encode", [
+    (1, True),  # torch loads for the images anyway
+    (cli.FAST_TEXT_MAX_PROMPTS + 1, False),  # loading torch is faster
+])
+def test_text_goes_to_torch(monkeypatch, n_prompts, images_to_encode):
     def no_text_encoder(model_name, model_id):
-        raise AssertionError("NumPy path used for too many prompts")
+        raise AssertionError("NumPy path used")
 
     class Model:
-        def encode_texts(self, texts):
-            return np.zeros((len(texts), 4), dtype=np.float32)
+        model_name = "tiny"
 
-    class Cache:
-        def get_model_id(self, model_name, pretrained):
+        def encode_texts(self, texts):
+            return np.ones((len(texts), 4), dtype=np.float32)
+
+        def model_id(self):
             return "org/tiny@abc"
 
     monkeypatch.setattr(textfast, "text_encoder", no_text_encoder)
-    lazy = cli._LazyModel("tiny", "test", quiet=True, cache=Cache())
-    monkeypatch.setattr(lazy, "_ensure_loaded", lambda: Model())
-    texts = ["dog"] * (cli.FAST_TEXT_MAX_PROMPTS + 1)
-    assert lazy.encode_texts(texts).shape == (len(texts), 4)
+    keywords = [f"dog {i}" for i in range(n_prompts)]
+    emb = cli._encode_keywords(
+        Model(), keywords, ["{}"], ("org/tiny@abc", None),
+        cache=None, images_to_encode=images_to_encode,
+    )
+    assert emb.shape == (n_prompts, 4)
 
 
 def test_default_context_length_is_open_clips():

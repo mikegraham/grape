@@ -200,14 +200,12 @@ class _LazyModel:
         self, model_name: str, pretrained: str, quiet: bool,
         cache: EmbeddingCache | None = None,
     ) -> None:
-        self._model_name = model_name
+        self.model_name = model_name
         self._pretrained = pretrained
         self._quiet = quiet
         self._cache = cache
         self._model: CLIPModel | None = None
         self._lock = threading.Lock()
-        # Set when text was encoded without torch: the model id it used.
-        self._fast_text_model_id: str | None = None
 
     def _ensure_loaded(self) -> CLIPModel:
         if self._model is None:
@@ -216,16 +214,16 @@ class _LazyModel:
                     # Before importing torch, so the read overlaps it.
                     if self._cache is not None:
                         model_id = self._cache.get_model_id(
-                            self._model_name, self._pretrained,
+                            self.model_name, self._pretrained,
                         )
                         if model_id is not None:
                             _start_reading_weights(model_id)
                     import grape.model
                     grape.model.preload_weights(
-                        self._model_name, self._pretrained,
+                        self.model_name, self._pretrained,
                     )
                     self._model = grape.model.CLIPModel(
-                        model_name=self._model_name,
+                        model_name=self.model_name,
                         pretrained=self._pretrained,
                         quiet=self._quiet,
                     )
@@ -240,24 +238,9 @@ class _LazyModel:
         return self._ensure_loaded().encode_images(image_paths)
 
     def encode_texts(self, texts: list[str]) -> NDArray[np.float32]:
-        # Without torch if the model isn't loaded: a search for a new
-        # keyword over an indexed library then never imports it.
-        few = len(texts) <= FAST_TEXT_MAX_PROMPTS
-        if few and self._model is None and self._cache is not None:
-            model_id = self._cache.get_model_id(self._model_name, self._pretrained)
-            if model_id is not None:
-                from grape.textfast import text_encoder
-                encoder = text_encoder(self._model_name, model_id)
-                if encoder is not None:
-                    log.debug("text: encoded without torch")
-                    self._fast_text_model_id = model_id
-                    return encoder(texts)
         return self._ensure_loaded().encode_texts(texts)
 
     def model_id(self) -> str:
-        if self._model is None and self._fast_text_model_id is not None:
-            # The text encoder read this model id's own weight file.
-            return self._fast_text_model_id
         return self._ensure_loaded().model_id()
 
 
@@ -280,6 +263,7 @@ def _encode_keywords(
     prompt_templates: list[str],
     cache_context: tuple[str | None, EmbeddingIndex | None],
     cache: EmbeddingCache | None,
+    images_to_encode: bool,
 ) -> NDArray[np.float32]:
     """Encode keyword prompts into text embeddings.
 
@@ -289,6 +273,11 @@ def _encode_keywords(
 
     With ensembling, each keyword produces N prompts.  We cache each
     prompt individually, then average + renormalize per keyword.
+
+    When no images need encoding (*images_to_encode* false), a few new
+    prompts are encoded in NumPy (grape.textfast): a search for a new
+    keyword over an indexed library then never imports torch. Otherwise
+    torch loads for the images anyway, and encodes the text too.
     """
     import numpy as np
 
@@ -313,29 +302,38 @@ def _encode_keywords(
     )
 
     if uncached_prompts:
-        # Encode only uncached prompts through the model.
-        fresh = model.encode_texts(uncached_prompts)
+        encoder = None
+        few = len(uncached_prompts) <= FAST_TEXT_MAX_PROMPTS
+        if few and not images_to_encode and model_id is not None:
+            from grape.textfast import text_encoder
+            encoder = text_encoder(model.model_name, model_id)
+        if encoder is not None:
+            # It read model_id's own weight file, so model_id stands.
+            log.debug("text: encoded without torch")
+            fresh = encoder(uncached_prompts)
+        else:
+            fresh = model.encode_texts(uncached_prompts)
 
-        # Now that the model is loaded, verify our cached model_id is
-        # still correct. _refresh_model_id already reconciled it with the
-        # disk, so a mismatch here means the weights were downloaded just
-        # now (bare id -> @commit) or the HF cache moved under us.
-        real_model_id = model.model_id()
-        if model_id is not None and real_model_id != model_id:
-            if real_model_id.startswith(model_id + "@"):
-                # Format migration: bare hf_hub path gained a @commit suffix.
-                # Rename all existing cache entries so they don't need
-                # to be recomputed.
-                log.debug("migrating model_id %r -> %r", model_id, real_model_id)
-                if cache is not None:
-                    cache.rename_model_id(model_id, real_model_id)
-            else:
-                log.warning(
-                    "model_id changed after load: cached %r, loaded %r;"
-                    " new embeddings are stored under the loaded id",
-                    model_id, real_model_id,
-                )
-        model_id = real_model_id
+            # Now that the model is loaded, verify our cached model_id is
+            # still correct. _refresh_model_id already reconciled it with the
+            # disk, so a mismatch here means the weights were downloaded just
+            # now (bare id -> @commit) or the HF cache moved under us.
+            real_model_id = model.model_id()
+            if model_id is not None and real_model_id != model_id:
+                if real_model_id.startswith(model_id + "@"):
+                    # Format migration: bare hf_hub path gained a @commit suffix.
+                    # Rename all existing cache entries so they don't need
+                    # to be recomputed.
+                    log.debug("migrating model_id %r -> %r", model_id, real_model_id)
+                    if cache is not None:
+                        cache.rename_model_id(model_id, real_model_id)
+                else:
+                    log.warning(
+                        "model_id changed after load: cached %r, loaded %r;"
+                        " new embeddings are stored under the loaded id",
+                        model_id, real_model_id,
+                    )
+            model_id = real_model_id
 
         new_pairs: list[tuple[str, NDArray[np.float32]]] = []
         for i, prompt in enumerate(uncached_prompts):
@@ -1394,11 +1392,21 @@ def _run_pipeline(
         )
         f_scan = ex.submit(_scan_files, path_args, recursive, cache)
 
-        # Text keyword embeddings (None when no text keywords).
+        # vstack of cached embeddings; overlaps with model load + encoding.
+        f_prepared = ex.submit(
+            lambda: _prepare_cached_embeddings(
+                f_scan.result(), f_cache_ctx.result(), cached_only,
+            ),
+        )
+
+        # Text keyword embeddings (None when no text keywords). Waits for
+        # the scan: unless there are new images to encode (prepared[3]),
+        # the text is encoded without loading torch.
         f_text_emb = ex.submit(
             lambda: _encode_keywords(
                 f_model.result(), score_keywords, prompt_templates,
                 f_cache_ctx.result(), cache,
+                images_to_encode=bool(f_prepared.result()[3]),
             ),
         ) if score_keywords else None
         # --like image embeddings (None when no --like). Depends on
@@ -1413,12 +1421,6 @@ def _run_pipeline(
             lambda: _combine_query_embeddings(
                 f_text_emb.result() if f_text_emb is not None else None,
                 f_like_emb.result() if f_like_emb is not None else None,
-            ),
-        )
-        # vstack of cached embeddings; overlaps with model load + encoding.
-        f_prepared = ex.submit(
-            lambda: _prepare_cached_embeddings(
-                f_scan.result(), f_cache_ctx.result(), cached_only,
             ),
         )
         # Image encoding needs only the model; scoring waits for the query.

@@ -577,6 +577,7 @@ def _stub_pipeline(monkeypatch, score=0.75):
 
     def _fake_encode_keywords(
         model, score_keywords, prompt_templates, cache_context, cache,
+        images_to_encode,
     ):
         return object()
 
@@ -838,6 +839,7 @@ def test_ensemble_prompts_uses_default_template_set(tmp_path, monkeypatch):
 
     def _fake_encode_keywords(
         model, score_keywords, prompt_templates, cache_context, cache,
+        images_to_encode,
     ):
         captured["prompt_templates"] = prompt_templates
         return object()
@@ -864,6 +866,7 @@ def test_ensemble_prompts_custom_templates_override_default(tmp_path, monkeypatc
 
     def _fake_encode_keywords(
         model, score_keywords, prompt_templates, cache_context, cache,
+        images_to_encode,
     ):
         captured["prompt_templates"] = prompt_templates
         return object()
@@ -896,7 +899,10 @@ def test_encode_keywords_rejects_prompts_averaging_to_zero():
             return {"a x": emb, "b x": -emb}
 
     with pytest.raises(ValueError, match="average to zero"):
-        _encode_keywords(object(), ["x"], ["a {}", "b {}"], ("m", None), _Cache())
+        _encode_keywords(
+            object(), ["x"], ["a {}", "b {}"], ("m", None), _Cache(),
+            images_to_encode=False,
+        )
 
 
 # --- cached model_id vs. the HF cache on disk (issue #14) ---
@@ -1091,6 +1097,7 @@ def test_encode_keywords_post_load_mismatch_warns_and_uses_loaded_id(caplog):
     with caplog.at_level("WARNING", logger="grape"):
         out = _encode_keywords(
             _Model(), ["dog"], ["a {}"], ("org/repo@old", None), cache,
+            images_to_encode=True,
         )
 
     assert out.shape == (1, 2)
