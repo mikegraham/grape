@@ -917,8 +917,7 @@ def hub(tmp_path, monkeypatch):
 
     root = tmp_path / "hub"
     root.mkdir()
-    monkeypatch.setenv("HUGGINGFACE_HUB_CACHE", str(root))
-    monkeypatch.delenv("HF_HOME", raising=False)
+    monkeypatch.setenv("HF_HUB_CACHE", str(root))
     monkeypatch.setattr(
         grape.model, "resolve_model_id",
         lambda *a: pytest.fail("cached run must not resolve via torch"),

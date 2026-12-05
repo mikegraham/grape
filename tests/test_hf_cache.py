@@ -1,6 +1,8 @@
 """Tests for HF Hub cache filesystem probing (no torch, no network)."""
 
 import os
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -33,31 +35,64 @@ def _make_snapshot(
 def hub(tmp_path, monkeypatch):
     root = tmp_path / "hub"
     root.mkdir()
-    monkeypatch.setenv("HUGGINGFACE_HUB_CACHE", str(root))
-    monkeypatch.delenv("HF_HOME", raising=False)
+    monkeypatch.setenv("HF_HUB_CACHE", str(root))
     return root
 
 
 # --- hf_cache_root env resolution ---
 
-def test_root_prefers_hub_cache(tmp_path, monkeypatch):
-    monkeypatch.setenv("HUGGINGFACE_HUB_CACHE", str(tmp_path / "explicit"))
+@pytest.fixture
+def no_hf_env(monkeypatch):
+    for name in ("HF_HUB_CACHE", "HUGGINGFACE_HUB_CACHE", "HF_HOME",
+                 "XDG_CACHE_HOME"):
+        monkeypatch.delenv(name, raising=False)
+
+
+def test_root_prefers_hf_hub_cache(tmp_path, monkeypatch, no_hf_env):
+    monkeypatch.setenv("HF_HUB_CACHE", str(tmp_path / "new"))
+    monkeypatch.setenv("HUGGINGFACE_HUB_CACHE", str(tmp_path / "legacy"))
     monkeypatch.setenv("HF_HOME", str(tmp_path / "ignored"))
-    assert hf_cache.hf_cache_root() == tmp_path / "explicit"
+    assert hf_cache.hf_cache_root() == tmp_path / "new"
 
 
-def test_root_falls_back_to_hf_home(tmp_path, monkeypatch):
-    monkeypatch.delenv("HUGGINGFACE_HUB_CACHE", raising=False)
+def test_root_then_legacy_hub_cache(tmp_path, monkeypatch, no_hf_env):
+    monkeypatch.setenv("HUGGINGFACE_HUB_CACHE", str(tmp_path / "legacy"))
+    monkeypatch.setenv("HF_HOME", str(tmp_path / "ignored"))
+    assert hf_cache.hf_cache_root() == tmp_path / "legacy"
+
+
+def test_root_then_hf_home(tmp_path, monkeypatch, no_hf_env):
     monkeypatch.setenv("HF_HOME", str(tmp_path / "hfhome"))
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "ignored"))
     assert hf_cache.hf_cache_root() == tmp_path / "hfhome" / "hub"
 
 
-def test_root_default_location(monkeypatch):
-    monkeypatch.delenv("HUGGINGFACE_HUB_CACHE", raising=False)
-    monkeypatch.delenv("HF_HOME", raising=False)
+def test_root_then_xdg_cache_home(tmp_path, monkeypatch, no_hf_env):
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg"))
+    assert hf_cache.hf_cache_root() == tmp_path / "xdg" / "huggingface" / "hub"
+
+
+def test_root_default_location(no_hf_env):
     assert hf_cache.hf_cache_root() == (
         Path.home() / ".cache" / "huggingface" / "hub"
     )
+
+
+def test_root_expands_user(monkeypatch, no_hf_env):
+    monkeypatch.setenv("HF_HUB_CACHE", "~/hfcache")
+    assert hf_cache.hf_cache_root() == Path.home() / "hfcache"
+
+
+def test_root_matches_huggingface_hub(tmp_path, monkeypatch, no_hf_env):
+    """Agree with huggingface_hub itself, which reads the env at import."""
+    monkeypatch.setenv("HUGGINGFACE_HUB_CACHE", str(tmp_path / "legacy"))
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg"))
+    out = subprocess.run(
+        [sys.executable, "-c",
+         "from huggingface_hub import constants; print(constants.HF_HUB_CACHE)"],
+        capture_output=True, text=True, check=True,
+    )
+    assert Path(out.stdout.strip()) == hf_cache.hf_cache_root()
 
 
 # --- cached_file_from_repo ---
