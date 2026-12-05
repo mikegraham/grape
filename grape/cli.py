@@ -568,8 +568,11 @@ def _check_paths(path_args: list[str]) -> None:
     for p in path_args:
         if p == "-":
             continue
-        if not os.path.isfile(p) and not os.path.isdir(p):
-            raise GrapeError(f"{p}: No such file or directory")
+        if os.path.isfile(p) or os.path.isdir(p):
+            continue
+        if os.path.exists(p):  # a FIFO or device, say
+            raise GrapeError(f"{p}: Not a regular file or directory")
+        raise GrapeError(f"{p}: No such file or directory")
 
 
 def _scan_files(

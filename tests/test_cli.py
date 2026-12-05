@@ -2407,3 +2407,14 @@ def test_stub_imports_hack_keeps_modules_already_imported(monkeypatch):
     sys.modules["transformers"] = real
     grape.cli._stub_imports_HACK()
     assert sys.modules["transformers"] is real
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="no FIFOs on Windows")
+def test_fifo_search_path_says_what_it_is(tmp_path):
+    """A path that exists but isn't a file or folder isn't 'missing'."""
+    import grape.cli as cli_mod
+
+    fifo = tmp_path / "pipe"
+    os.mkfifo(fifo)
+    with pytest.raises(GrapeError, match="Not a regular file or directory"):
+        cli_mod._check_paths([str(fifo)])
