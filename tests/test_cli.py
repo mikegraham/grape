@@ -25,6 +25,7 @@ from grape.cli import (
     _like_records,
     _shell_quote,
     _show_in_webview,
+    _user_cache_dir,  # the real one: conftest patches grape.cli's
     main,
     parse_keywords,
 )
@@ -97,16 +98,13 @@ def test_import_starts_no_blas_threads_and_leaves_env_alone():
     assert out.stdout.split() == ["1", "None"]
 
 
-def test_threshold_prints_deprecation_notice(tmp_path):
-    import subprocess
-    import sys
-
-    out = subprocess.run(
-        [sys.executable, "-m", "grape", "--no-cache", "-t", "0.2",
-         "-k", "dog", str(tmp_path / "missing.jpg")],
-        capture_output=True, text=True,
-    )
-    assert "-t/--threshold is deprecated" in out.stderr
+def test_threshold_prints_deprecation_notice(tmp_path, monkeypatch):
+    image_path = tmp_path / "a.jpg"
+    Image.new("RGB", (1, 1)).save(image_path)
+    _stub_pipeline(monkeypatch)
+    _, err, code = run_main(["-t", "0.2", "-k", "dog", str(image_path)], monkeypatch)
+    assert code == 0
+    assert "-t/--threshold is deprecated" in err
 
 
 # --- parse_keywords ---
@@ -2210,8 +2208,6 @@ def test_ensemble_prompts_rejects_template_without_exactly_one_slot(
 def test_user_cache_dir_matches_platformdirs(monkeypatch, xdg):
     """The Linux shortcut must give exactly platformdirs' answer."""
     from platformdirs import user_cache_dir
-
-    from grape.cli import _user_cache_dir
 
     if xdg is None:
         monkeypatch.delenv("XDG_CACHE_HOME", raising=False)
