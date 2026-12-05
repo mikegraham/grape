@@ -88,19 +88,12 @@ def generate_view_screenshot() -> None:
     from grape.cli import _format_html
     from grape.search import ScoredImage
 
-    result = subprocess.run(
-        [
-            sys.executable, "-m", "grape",
-            "--no-cache", "--model", MODEL,
-            "--scores", "--keywords", "dog",
-            "--top", "5",
-            "-R", "tests/fixtures",
-        ],
-        capture_output=True, text=True, check=True, cwd=REPO,
+    stdout = _run_grape(
+        ["--scores", "--keywords", "dog", "--top", "5", "-R", "tests/fixtures"],
     )
 
     results = []
-    for line in result.stdout.strip().splitlines():
+    for line in stdout.strip().splitlines():
         parts = line.split("  ", 1)
         if len(parts) != 2:
             continue
