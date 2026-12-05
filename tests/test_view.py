@@ -11,8 +11,8 @@ import numpy as np
 import pytest
 from PIL import Image
 
-from grape.cli import SNAP_MAX_RESULTS, _format_html
 from grape.search import ScoredImage
+from grape.view import SNAP_MAX_RESULTS, _format_html
 
 
 @pytest.fixture(scope="module")

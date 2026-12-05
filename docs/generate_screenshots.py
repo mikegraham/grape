@@ -56,7 +56,7 @@ def screenshot_inputs_hash() -> str:
             h.update(p.read_bytes())
             h.update(b"\0")
 
-    from grape.cli import _HTML_TEMPLATE_TEXT
+    from grape.view import _HTML_TEMPLATE_TEXT
     h.update(b"template\0")
     h.update(_HTML_TEMPLATE_TEXT.encode())
 
@@ -85,8 +85,8 @@ def _run_grape(args: list[str]) -> str:
 
 def generate_view_screenshot() -> None:
     """Run grape, render --view HTML in headless Firefox, screenshot it."""
-    from grape.cli import _format_html
     from grape.search import ScoredImage
+    from grape.view import _format_html
 
     stdout = _run_grape(
         ["--scores", "--keywords", "dog", "--top", "5", "-R", "tests/fixtures"],
