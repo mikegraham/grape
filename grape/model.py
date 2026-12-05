@@ -161,6 +161,11 @@ class CLIPModel:
             if self._init_model_fast(open_clip, model_name, pretrained, weights):
                 return
 
+        # Hand open_clip the cached file itself when there is one: its Hub
+        # lookup follows refs/main, which may name a snapshot without it.
+        cached = _cached_weight_path(model_name, pretrained)
+        if cached is not None:
+            pretrained = cached
         self.model, _, self.preprocess = (
             open_clip.create_model_and_transforms(
                 model_name,
