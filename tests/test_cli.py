@@ -532,6 +532,8 @@ def test_closed_stdout_pipe_exits_quietly():
     assert proc.wait() == 1
 
 
+# Windows reports this write as EINVAL, not a broken pipe.
+@pytest.mark.skipif(sys.platform == "win32", reason="EINVAL on Windows")
 def test_stdout_closed_before_final_flush_exits_quietly():
     """Output still buffered when main() returns, to a reader that has
     already gone: exit 1 with no traceback."""
