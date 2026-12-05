@@ -576,7 +576,7 @@ def _scan_files(
     path_args: list[str],
     recursive: bool,
     cache: "EmbeddingCache | None",
-) -> tuple[list[ImageRecord], ScanReport]:
+) -> list[ImageRecord]:
     """List candidate image files from CLI paths, opening none of them.
 
     Every file is a candidate except those the cache records as not
@@ -613,24 +613,23 @@ def _scan_files(
         print(f"grape: {p}: No such file or directory", file=sys.stderr)
 
     log.debug("scan_files: %d candidate files", len(items))
-    return items, ScanReport(image_count=len(items))
+    return items
 
 
 def _prepare_cached_embeddings(
-    scan_result: tuple[list[ImageRecord], ScanReport],
+    items: list[ImageRecord],
     cache_context: tuple[str | None, EmbeddingIndex | None],
     cached_only: bool = False,
 ) -> tuple[
     NDArray[np.float32] | None, list[int],
-    list[ImageRecord], list[ImageRecord], ScanReport,
+    list[ImageRecord], list[ImageRecord],
 ]:
     """Split scanned images into cached/uncached.
 
     Returns (cache matrix | None, matrix row of each cached item,
-    cached_items, uncached_items, scan_done).
+    cached_items, uncached_items).
     """
     _model_id, cached_index = cache_context
-    items, scan_done = scan_result
 
     cached_items: list[ImageRecord] = []
     cached_rows: list[int] = []
@@ -659,20 +658,20 @@ def _prepare_cached_embeddings(
         cached_index.matrix
         if cached_index is not None and cached_rows else None
     )
-    return image_emb, cached_rows, cached_items, uncached_items, scan_done
+    return image_emb, cached_rows, cached_items, uncached_items
 
 
 def _score_all(
     prepared: tuple[
         NDArray[np.float32] | None, list[int],
-        list[ImageRecord], list[ImageRecord], ScanReport,
+        list[ImageRecord], list[ImageRecord],
     ],
     model: _LazyModel,
     get_query: Callable[[], NDArray[np.float32]],
     cache: EmbeddingCache | None,
     quiet: bool,
     verbose: bool,
-) -> tuple[ScoreTable, ScanReport]:
+) -> ScoreTable:
     """Compute every scanned image's similarity to each query embedding.
 
     *get_query* is only called once the new images are encoded, so image
@@ -682,7 +681,7 @@ def _score_all(
 
     from grape.search import ENCODE_BATCH_SIZE, _get_embeddings
 
-    image_emb, cached_rows, cached_items, uncached_items, scan_done = prepared
+    image_emb, cached_rows, cached_items, uncached_items = prepared
 
     paths = [item.path for item in cached_items]
     new_embs: list[NDArray[np.float32]] = []
@@ -755,11 +754,11 @@ def _score_all(
         sims.append((image_emb @ query_emb.T)[cached_rows])
     if new_embs:
         sims.append(np.vstack(new_embs) @ query_emb.T)
-    return ScoreTable(paths=paths, sims=np.vstack(sims)), scan_done
+    return ScoreTable(paths=paths, sims=np.vstack(sims))
 
 
 def _filter_and_sort(
-    score_result: tuple[ScoreTable, ScanReport],
+    table: ScoreTable,
     keywords: list[str],
     exclude_keywords: list[str],
     like_paths: list[str],
@@ -772,8 +771,6 @@ def _filter_and_sort(
     Runs on the main thread after the executor finishes.
     """
     import numpy as np
-
-    table, _scan_done = score_result
 
     if not table.paths:
         # Checked after encoding: the scan lists candidates, and only
@@ -888,11 +885,6 @@ def _emit(
 # ---------------------------------------------------------------------------
 # Data types
 # ---------------------------------------------------------------------------
-
-@dataclass
-class ScanReport:
-    image_count: int
-
 
 @dataclass
 class ScoreTable:
@@ -1420,7 +1412,7 @@ def _run_pipeline(
         wait(watched, return_when=FIRST_EXCEPTION)
         if f_query.done():
             f_query.result()  # raises its error, if any
-        score_result_value = f_score.result()
+        table = f_score.result()
     finally:
         # After a failure, don't wait for the remaining work; run()
         # exits without joining the threads.
@@ -1429,7 +1421,7 @@ def _run_pipeline(
     # Post-processing and output run on the main thread (pywebview
     # requires it, and stdout is cleaner without thread interleaving).
     ranking = _filter_and_sort(
-        score_result_value, keywords, exclude_keywords, like_paths,
+        table, keywords, exclude_keywords, like_paths,
         threshold, top, quiet,
     )
     _emit(
