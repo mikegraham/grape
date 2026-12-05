@@ -3,7 +3,6 @@
 Public API:
     CLIPModel          -- encode images and text to embeddings
     resolve_model_id   -- stable model identifier without loading weights
-    preload_weights    -- kick off background weight read for fast startup
 
 Uses OpenCLIP (Cherti et al., 2023) for model loading and inference.
 https://arxiv.org/abs/2212.07143
@@ -18,7 +17,6 @@ This module contains some crazy hacks to reduce latency.
 from __future__ import annotations
 
 import functools
-import hashlib
 import importlib
 import logging
 import os
@@ -26,7 +24,7 @@ import struct
 import sys
 import threading
 from collections.abc import Iterator, Sequence
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from typing import Any
@@ -36,8 +34,14 @@ import torch
 from numpy.typing import NDArray
 from PIL import Image
 
+from grape.cpus import cpu_threads, usable_cpus
 from grape.hf_cache import WEIGHT_FILENAMES as _WEIGHT_FILENAMES
 from grape.hf_cache import cached_file_from_repo as _cached_file_from_repo
+from grape.openclip_files import (
+    builtin_model_config,
+    fast_tokenizer_dir,
+    sentencepiece_tokenizer,
+)
 from grape.search import ENCODE_BATCH_SIZE
 
 # Cap on uniformly-sampled frames per animated GIF/WEBP/APNG. K=8 is
@@ -65,32 +69,12 @@ def pick_device() -> str:
         name = getattr(torch, device).get_device_name(0)
         log.debug("device: %s (%s)", device, name)
     return device
-    log.debug("device: cpu (torch %s sees no xpu or cuda)", torch.__version__)
-    return "cpu"
 
 
 # From this many prompts in one call, text encodes faster on the GPU than
 # on the CPU, even counting the GPU's startup (~12-15 prompts measured with
 # SigLIP2-L on an Intel Xe3 iGPU).
 GPU_TEXT_MIN_PROMPTS = 16
-
-
-def _cpu_threads() -> int:
-    """Threads for torch on the CPU: three quarters of the usable CPUs.
-
-    Every CPU (torch's default) was the slowest setting for a full run on
-    both a hybrid 8-core laptop and a 24-core server: grape's image-decode
-    threads need CPU at the same time.
-    """
-    cpus: int | None
-    getaffinity = getattr(os, "sched_getaffinity", None)
-    if getaffinity is not None:
-        cpus = len(getaffinity(0))  # respects taskset and containers
-    else:
-        cpus = os.cpu_count()
-    if cpus is None:  # the OS can't say
-        return 1
-    return max(1, cpus * 3 // 4)
 
 
 # ---------------------------------------------------------------------------
@@ -113,24 +97,24 @@ class CLIPModel:
         # the model moves to self.device once built.
         self.device = "cpu"
         self._decode_pool: ThreadPoolExecutor | None = None
-        open_clip = _import_open_clip(
-            use_transformers=_model_needs_transformers(model_name),
-            model_name=model_name,
-        )
+        start_heif_registration()
+        needs_transformers = _model_needs_transformers(model_name)
+        open_clip = _import_open_clip(use_transformers=needs_transformers)
+        weights = _read_weights_in_background(model_name, pretrained)
         if not quiet:
             print("Loading model...", end=" ", flush=True, file=sys.stderr)
         try:
-            self._init_model(open_clip, model_name, pretrained)
+            self._init_model(open_clip, model_name, pretrained, weights)
         except (ImportError, RuntimeError) as exc:
             if not _requires_transformers(exc):
                 raise
             open_clip = _import_open_clip(use_transformers=True)
-            self._init_model(open_clip, model_name, pretrained)
+            self._init_model(open_clip, model_name, pretrained, weights)
         self._open_clip = open_clip
         size = self.model.visual.preprocess_cfg["size"]
         self._image_size = max(size) if isinstance(size, (tuple, list)) else size
         self.device = pick_device()
-        torch.set_num_threads(_cpu_threads())  # text usually runs on the CPU
+        torch.set_num_threads(cpu_threads())  # text usually runs on the CPU
         self._text_on_gpu = False
         self._gpu_move_lock = threading.Lock()
         self.model.eval()
@@ -152,60 +136,61 @@ class CLIPModel:
         """fp16 autocast off-CPU: matmuls run on tensor cores (Intel XMX,
         NVIDIA) at ~4x fp32 speed. Scores move by <0.001, well inside the
         noise between models; bf16 drifts ~10x more, so fp16 it is."""
-        if self.device == "cpu":
+        # The device type: "cuda", not "cuda:1"; "cpu" for "cpu:0" too.
+        device_type = torch.device(self.device).type
+        if device_type == "cpu":
             return nullcontext()
-        return torch.autocast(self.device, dtype=torch.float16)
+        return torch.autocast(device_type, dtype=torch.float16)
 
     def _init_model(
         self,
         open_clip: Any,
         model_name: str,
         pretrained: str,
+        weights: Future[dict] | None,
     ) -> None:
         """Initialize the model and preprocess transform.
 
         Two paths:
 
-        Fast path: if preload_weights() was called earlier and the state
-        dict is ready, use _init_model_fast() which skips ~700ms of
-        tensor allocation via torch.device('meta').
+        Fast path: the weights are being read in the background
+        (_read_weights_in_background); _init_model_fast() builds the model
+        skeleton under torch.device('meta') and assigns them.
 
         Slow path: normal open_clip.create_model_and_transforms().
         """
-        state_dict = _take_preloaded_state_dict(model_name, pretrained)
-        if state_dict is not None:
-            self._init_model_fast(open_clip, model_name, pretrained, state_dict)
-            return
+        if weights is not None:
+            if self._init_model_fast(open_clip, model_name, pretrained, weights):
+                return
 
+        # Hand open_clip the cached file itself when there is one: its Hub
+        # lookup follows refs/main, which may name a snapshot without it.
         cached = _cached_weight_path(model_name, pretrained)
-        pretrained_ref = cached or pretrained
         if cached is not None:
-            offline_ctx = _temporary_hf_hub_offline()
-        else:
-            offline_ctx = nullcontext()
-        with offline_ctx:
-            self.model, _, self.preprocess = (
-                open_clip.create_model_and_transforms(
-                    model_name,
-                    pretrained=pretrained_ref,
-                    device=self.device,
-                )
+            pretrained = cached
+        self.model, _, self.preprocess = (
+            open_clip.create_model_and_transforms(
+                model_name,
+                pretrained=pretrained,
+                device=self.device,
             )
+        )
 
     def _init_model_fast(
         self,
         open_clip: Any,
         model_name: str,
         pretrained: str,
-        state_dict: dict,
-    ) -> None:
-        """Load model using a pre-read state dict.
+        weights: Future[dict],
+    ) -> bool:
+        """Load model using weights read in the background.
 
         Skips open_clip's download/checkpoint logic by constructing the
-        model with load_weights=False and assigning the pre-loaded tensors.
+        model with load_weights=False and assigning the pre-read tensors.
+        Returns False if the read or load failed.
         """
-        _init_from_state_dict(
-            self, open_clip, model_name, pretrained, state_dict,
+        return _init_from_state_dict(
+            self, open_clip, model_name, pretrained, weights,
         )
 
     def model_id(self) -> str:
@@ -224,9 +209,7 @@ class CLIPModel:
 
     def embed_dim(self) -> int:
         """Embedding dimensionality for this model architecture."""
-        open_clip = _import_open_clip(
-            use_transformers=False, model_name=self._model_name,
-        )
+        open_clip = _import_open_clip(use_transformers=False)
         cfg = open_clip.get_model_config(self._model_name)
         dim: int = cfg["embed_dim"]
         return dim
@@ -303,7 +286,7 @@ class CLIPModel:
         """
         if self._decode_pool is None:
             self._decode_pool = ThreadPoolExecutor(
-                max_workers=os.cpu_count() or 4,
+                max_workers=usable_cpus(),
                 thread_name_prefix="grape-decode",
             )
         loaded = list(self._decode_pool.map(self._load_tensor, image_paths))
@@ -352,8 +335,8 @@ def _register_heif() -> None:
 
 
 # HEIC/HEIF (iPhone photos) isn't built into Pillow, and pillow_heif takes
-# ~80 ms to import: a background thread, started alongside the weight read
-# (preload_weights) or else by the first decode.
+# ~80 ms to import: a background thread, started by CLIPModel.__init__ or
+# else by the first decode.
 _heif_thread = threading.Thread(target=_register_heif, daemon=True)
 _heif_lock = threading.Lock()
 
@@ -421,15 +404,11 @@ def get_hf_hub(model_name: str, pretrained: str) -> str:
     Requires open_clip to be imported.
     """
     try:
-        open_clip = _import_open_clip(
-            use_transformers=False, model_name=model_name,
-        )
+        open_clip = _import_open_clip(use_transformers=False)
     except ImportError as exc:
         if not _requires_transformers(exc):
             raise
-        open_clip = _import_open_clip(
-            use_transformers=True, model_name=model_name,
-        )
+        open_clip = _import_open_clip(use_transformers=True)
     cfg = open_clip.get_pretrained_cfg(model_name, pretrained)
     hf_hub: str = (cfg or {}).get("hf_hub", "")
     return hf_hub.rstrip("/")
@@ -448,37 +427,26 @@ def resolve_model_id(
 
 
 # ---------------------------------------------------------------------------
-# Startup hacks
+# Startup hacks: loading the model faster than open_clip's normal path.
 #
-# Everything below exists to reduce startup latency. The normal open_clip
-# path (import open_clip -> create_model -> load_checkpoint) takes ~3s on
-# a cold start.  These hacks bring it to ~1s by:
+#   1. Import stubs (CLI only, ~3 s): stand-ins for transformers and
+#      torch._dynamo (and its sympy), skipped by `import open_clip`.
+#   2. Fast tokenizers: SentencePiece or the tokenizers library instead of
+#      transformers (grape.openclip_files, _FastHFTokenizer).
+#   3. HF cache probing (~0.2 s): read the cache's directory layout directly
+#      instead of going through huggingface_hub.
+#   4. Weight read-ahead: the CLI pulls the weight file into the OS cache
+#      while torch imports, and CLIPModel.__init__ reads it into a state
+#      dict while the model skeleton is built (_read_weights_in_background).
+#   5. Fast init: build the model with load_weights=False, then assign the
+#      state dict that was read.
 #
-#   1. Import stubs (~2.7s saved, CLI only): fake modules in sys.modules
-#      so that `import open_clip` skips heavy dependencies we never use
-#      (transformers, CoCa, timm, torch._dynamo/sympy).
-#
-#   2. HF cache probing (~0.2s saved): read the HF Hub cache directory
-#      layout directly instead of going through huggingface_hub APIs.
-#
-#   3. Background weight preload: start reading weights from disk in a
-#      thread while the open_clip import is still happening, so the
-#      state dict is warm by the time we need it.
-#
-#   4. Fast init from state dict: construct the model with
-#      load_weights=False, then assign the pre-loaded state dict.
-#      Skips open_clip's download/checkpoint logic entirely.
-#
-# Each hack is brittle in a specific way (documented inline). When an
-# assumption breaks, we fall back to the normal open_clip path -- slower
-# but correct.
+# Each is brittle in its own way (documented inline); when an assumption
+# breaks, we fall back to open_clip's normal path.
 # ---------------------------------------------------------------------------
 
 _open_clip_module = None
 _open_clip_fast_path = False
-# Tagged with the (model_name, pretrained) it was read for.
-_preloaded_state_dict: tuple[tuple[str, str], dict] | None = None
-_preload_thread: "threading.Thread | None" = None
 
 
 # -- Hack 1: Import stubs -------------------------------------------------
@@ -488,7 +456,7 @@ _preload_thread: "threading.Thread | None" = None
 # drops a stub when the model needs the real module.
 
 # The modules cli._stub_imports_HACK stubs.
-_STUBBED = ("transformers", "open_clip.timm_model", "torch._dynamo")
+_STUBBED = ("transformers", "torch._dynamo")
 
 
 def _is_stub(module: object) -> bool:
@@ -511,57 +479,15 @@ def _forget_open_clip() -> None:
             del sys.modules[name]
 
 
-def _builtin_model_config(model_name: str) -> dict | None:
-    """Read open_clip's built-in JSON config without importing open_clip."""
-    oc_init = sys.modules.get("open_clip", None)
-    if oc_init is not None and getattr(oc_init, "__file__", None) is not None:
-        cfg_dir = Path(oc_init.__file__).parent / "model_configs"  # type: ignore[arg-type]
-    else:
-        import importlib.util
-        spec = importlib.util.find_spec("open_clip")
-        if spec is None or spec.origin is None:
-            return None
-        cfg_dir = Path(spec.origin).parent / "model_configs"
-    cfg_file = cfg_dir / f"{model_name}.json"
-    if not cfg_file.is_file():
-        return None
-    import json
-    # JSON is UTF-8 by spec; the locale default is cp1252 on Windows.
-    cfg: dict = json.loads(cfg_file.read_text(encoding="utf-8"))
-    return cfg
-
-
-def _model_needs_timm(model_name: str) -> bool:
-    """Check whether a model architecture requires timm."""
-    cfg = _builtin_model_config(model_name)
-    if cfg is None:
-        return True  # can't tell, assume yes (safe)
-    vcfg = cfg.get("vision_cfg", {})
-    return isinstance(vcfg, dict) and "timm_model_name" in vcfg
-
-
 def _model_needs_transformers(model_name: str) -> bool:
     """True when the model's text tower or tokenizer needs transformers."""
-    cfg = _builtin_model_config(model_name)
+    cfg = builtin_model_config(model_name)
     if cfg is None:
         return True  # unknown model, assume yes (safe)
     text_cfg = cfg.get("text_cfg", {})
     if not text_cfg.get("hf_tokenizer_name"):
         return False
-    return _fast_tokenizer_dir(text_cfg) is None
-
-
-def _fast_tokenizer_dir(text_cfg: dict) -> Path | None:
-    """Cached snapshot dir, if _FastHFTokenizer can stand in for HFTokenizer."""
-    if text_cfg.get("hf_model_name") or text_cfg.get("tokenizer_mode"):
-        return None
-    if set(text_cfg.get("tokenizer_kwargs", {})) - {"clean"}:
-        return None
-    repo = text_cfg["hf_tokenizer_name"]
-    config = _cached_file_from_repo(repo, "tokenizer_config.json")
-    if config is None or _cached_file_from_repo(repo, "tokenizer.json") is None:
-        return None
-    return Path(config).parent
+    return fast_tokenizer_dir(text_cfg) is None
 
 
 class _FastHFTokenizer:
@@ -597,95 +523,7 @@ class _FastHFTokenizer:
         return torch.tensor([e.ids for e in encodings], dtype=torch.long)
 
 
-# tokenizer.json files, by SHA-256 of their contents, that have an
-# equivalent SentencePiece model: (repo, file, SHA-256 of that file).
-# tokenizers parses a 256k-word tokenizer.json in ~2 s, holding the GIL;
-# SentencePiece loads the same vocabulary in ~0.1 s without it. Keyed by
-# contents, so a changed tokenizer.json quietly falls back to the JSON.
-# test_sentencepiece_tokenizer_matches_json checks each entry.
-_SENTENCEPIECE_EQUIVALENTS = {
-    # Gemma's tokenizer, shared by every SigLIP 2 model. timm's repos
-    # ship only tokenizer.json; Google's ship tokenizer.model too.
-    "220c63d496e0c14e63eb656c91e0215e926202e4c74b1f089e09f1920d779b04": (
-        "google/siglip2-base-patch16-256",
-        "tokenizer.model",
-        "61a7b147390c64585d6c3543dd6fc636906c9af3865a5548f27f31aee1d4c8e2",
-    ),
-}
-
-
-def _sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with open(path, "rb") as f:
-        while chunk := f.read(1 << 20):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
-def _sentencepiece_equivalent(tokenizer_json: Path) -> Path | None:
-    """A verified SentencePiece model equivalent to *tokenizer_json*, or None.
-
-    Downloaded once (4 MB) into the Hugging Face cache; offline, the
-    tokenizer.json is used instead.
-    """
-    entry = _SENTENCEPIECE_EQUIVALENTS.get(_sha256(tokenizer_json))
-    if entry is None:
-        return None
-    repo, filename, sha256 = entry
-    path = _cached_file_from_repo(repo, filename)
-    if path is None:
-        from huggingface_hub import hf_hub_download
-        try:
-            path = hf_hub_download(repo, filename)
-        except OSError as exc:
-            log.debug("no %s from %s (%s); using tokenizer.json", filename, repo, exc)
-            return None
-    if _sha256(Path(path)) != sha256:
-        log.debug("%s from %s has changed; using tokenizer.json", filename, repo)
-        return None
-    return Path(path)
-
-
-class _SentencePieceTokenizer:
-    """_FastHFTokenizer's output from an equivalent SentencePiece model.
-
-    Matches tokenizer.json files whose post-processor appends the EOS token
-    and which pad on the right, as Gemma's does.
-    """
-
-    def __init__(
-        self, model_file: Path, snapshot: Path, context_length: int, clean: str,
-    ) -> None:
-        import json
-
-        import sentencepiece
-        from open_clip.tokenizer import get_clean_fn
-
-        config = json.loads(  # UTF-8 by spec, not the locale's encoding
-            (snapshot / "tokenizer_config.json").read_text(encoding="utf-8")
-        )
-        pad = config["pad_token"]
-        pad = pad["content"] if isinstance(pad, dict) else pad
-        self._sp = sentencepiece.SentencePieceProcessor(model_file=str(model_file))
-        self._clean = get_clean_fn(clean)
-        self._length = context_length
-        self._pad = self._sp.piece_to_id(pad)
-
-    def __call__(self, texts: list[str]) -> torch.Tensor:
-        rows = []
-        for text in texts:
-            ids = self._sp.encode(self._clean(text))[: self._length - 1]
-            ids.append(self._sp.eos_id())
-            ids.extend([self._pad] * (self._length - len(ids)))
-            rows.append(ids)
-        return torch.tensor(rows, dtype=torch.long)
-
-
-def _import_open_clip(
-    *,
-    use_transformers: bool,
-    model_name: str | None = None,
-):
+def _import_open_clip(*, use_transformers: bool):
     """Import open_clip, keeping the CLI's import stubs the model can do
     without."""
     global _open_clip_fast_path, _open_clip_module
@@ -699,8 +537,6 @@ def _import_open_clip(
     if use_transformers:
         # transformers' lazy imports trip on the torch._dynamo stub too.
         _drop_stubs(*_STUBBED)
-    elif model_name is None or _model_needs_timm(model_name):
-        _drop_stubs("open_clip.timm_model")
     stubbed = any(_is_stub(sys.modules.get(name)) for name in _STUBBED)
     try:
         _open_clip_module = importlib.import_module("open_clip")
@@ -728,7 +564,7 @@ def _requires_transformers(exc: Exception) -> bool:
     return _is_stub(sys.modules.get("transformers"))
 
 
-# -- Hack 2: HF cache probing ---------------------------------------------
+# -- Hack 3: HF cache probing ---------------------------------------------
 #
 # huggingface_hub's Python API adds ~0.2s of overhead to locate a cached
 # file. We probe the cache directory layout directly: the structure is
@@ -738,16 +574,9 @@ def _requires_transformers(exc: Exception) -> bool:
 
 
 
-def _has_cached_weights(model_name: str, pretrained: str) -> bool:
-    """Return True if this model has local HF weight files cached."""
-    return _cached_weight_path(model_name, pretrained) is not None
-
-
 def _cached_weight_path(model_name: str, pretrained: str) -> str | None:
     """Return a local cached checkpoint path for this model when available."""
-    open_clip = _import_open_clip(
-        use_transformers=False, model_name=model_name,
-    )
+    open_clip = _import_open_clip(use_transformers=False)
     cfg = open_clip.get_pretrained_cfg(model_name, pretrained) or {}
     hf_hub = str(cfg.get("hf_hub", "")).rstrip("/")
     if not hf_hub:
@@ -759,22 +588,6 @@ def _cached_weight_path(model_name: str, pretrained: str) -> str | None:
     return None
 
 
-@contextmanager
-def _temporary_env(name: str, value: str):
-    """Temporarily set an environment variable."""
-    had_value = name in os.environ
-    previous = os.environ.get(name)
-    os.environ[name] = value
-    try:
-        yield
-    finally:
-        if had_value:
-            assert previous is not None
-            os.environ[name] = previous
-        else:
-            os.environ.pop(name, None)
-
-
 def _load_tokenizer(open_clip: Any, model_name: str) -> Any:
     """HF tokenizers probe the Hub even when cached; load from the snapshot dir."""
     cfg = open_clip.get_model_config(model_name) or {}
@@ -782,14 +595,12 @@ def _load_tokenizer(open_clip: Any, model_name: str) -> Any:
     context_length = text_cfg.get(
         "context_length", open_clip.tokenizer.DEFAULT_CONTEXT_LENGTH,
     )
-    fast = _fast_tokenizer_dir(text_cfg) if "hf_tokenizer_name" in text_cfg else None
+    sentencepiece = sentencepiece_tokenizer(text_cfg)
+    if sentencepiece is not None:
+        return lambda texts: torch.from_numpy(sentencepiece(texts))
+    fast = fast_tokenizer_dir(text_cfg) if "hf_tokenizer_name" in text_cfg else None
     if fast is not None:
         clean = text_cfg.get("tokenizer_kwargs", {}).get("clean", "whitespace")
-        sentencepiece_model = _sentencepiece_equivalent(fast / "tokenizer.json")
-        if sentencepiece_model is not None:
-            return _SentencePieceTokenizer(
-                sentencepiece_model, fast, context_length, clean,
-            )
         return _FastHFTokenizer(fast, context_length, clean)
     repo = text_cfg.get("hf_tokenizer_name")
     local = _cached_file_from_repo(repo, "tokenizer_config.json") if repo else None
@@ -803,11 +614,6 @@ def _load_tokenizer(open_clip: Any, model_name: str) -> Any:
     )
 
 
-def _temporary_hf_hub_offline():
-    """Temporarily force huggingface_hub into offline mode."""
-    return _temporary_env("HF_HUB_OFFLINE", "1")
-
-
 @contextmanager
 def _suppress_open_clip_no_weights_warning():
     """Suppress open_clip's stale "no pretrained weights" warning during fast-init.
@@ -817,7 +623,7 @@ def _suppress_open_clip_no_weights_warning():
     (``logging.warning(...)``), on its ``open_clip.factory`` logger in
     4.x. In our fast-init path the warning is technically correct at the
     moment it fires but stale a few lines later, after we
-    ``load_state_dict`` from preloaded weights.
+    ``load_state_dict`` from pre-read weights.
 
     A logger's filters only see records created on that logger, not ones
     propagated from children, so the filter goes on both loggers. It is
@@ -848,77 +654,47 @@ def _suppress_open_clip_no_weights_warning():
             lg.removeFilter(f)
 
 
-# -- Hacks 3 & 4: Background weight preload + fast init -------------------
+# -- Hacks 4 & 5: Background weight read + fast init ----------------------
 #
 # open_clip's normal path downloads + loads weights synchronously inside
-# create_model_and_transforms().  We split this into two cheaper steps:
+# create_model_and_transforms().  We split this into two steps that
+# overlap:
 #
-#   1. Reading the safetensors file in a background thread (preload_weights)
-#      while the open_clip import is still happening.
+#   1. Reading the checkpoint file in a background thread
+#      (_read_weights_in_background), started early in CLIPModel.__init__.
 #
-#   2. Constructing the model on CPU with load_weights=False, then
-#      assigning the pre-loaded state dict via load_state_dict(assign=True).
+#   2. Meanwhile, constructing the model skeleton with load_weights=False,
+#      then assigning the read state dict via load_state_dict(assign=True).
 #      This skips open_clip's download/checkpoint logic entirely.
 #
 # Float16 checkpoints (e.g. EVA02-L-14) are upcast to float32 before
 # assignment, since CPU inference expects float32 inputs.
 #
-# If the safetensors file isn't cached locally, or preload_weights wasn't
-# called, CLIPModel falls back to the normal open_clip path.
+# If the checkpoint isn't cached locally, or reading it fails, CLIPModel
+# falls back to the normal open_clip path.
 
-def preload_weights(model_name: str, pretrained: str) -> None:
-    """Start reading model weights from disk in a background thread.
+def _read_weights_in_background(
+    model_name: str, pretrained: str,
+) -> Future[dict] | None:
+    """Start reading the model's checkpoint in a background thread.
 
-    Call this early (e.g. during imports) so the state dict is warm by
-    the time CLIPModel.__init__ runs. Only works when weights are
-    locally cached in the HF hub directory.
+    Returns None when the checkpoint isn't cached locally.
     """
-    global _preload_thread, _preloaded_state_dict
-    if _preload_thread is not None:
-        return  # already started
-    needs_tf = _model_needs_transformers(model_name)
-    _import_open_clip(use_transformers=needs_tf, model_name=model_name)
     path = _cached_weight_path(model_name, pretrained)
     if path is None:
-        return
-
-    def _load():
-        global _preloaded_state_dict
-        if path.endswith(".safetensors"):
-            from safetensors.torch import load_file
-            state_dict = load_file(path)
-        else:
-            state_dict = torch.load(path, map_location="cpu", weights_only=True)
-        _preloaded_state_dict = ((model_name, pretrained), state_dict)
-
-    _preload_thread = threading.Thread(target=_load, daemon=True)
-    _preload_thread.start()
-    start_heif_registration()
-
-
-def _take_preloaded_state_dict(model_name: str, pretrained: str) -> dict | None:
-    """Wait for and consume the preloaded state dict, if it is for this model.
-
-    Clears the preload state so it can't be used twice. Returns None if no
-    preload was started, or if it was for another model or checkpoint:
-    load_state_dict(strict=True) would accept any checkpoint of the same
-    architecture, silently giving the wrong weights.
-    """
-    global _preload_thread, _preloaded_state_dict
-    if _preload_thread is None:
         return None
-    _preload_thread.join(timeout=30)
-    if _preload_thread.is_alive():
-        # Timed out waiting for background weight read; fall back to
-        # normal open_clip loading.
-        return None
-    loaded = _preloaded_state_dict
-    _preload_thread = None
-    _preloaded_state_dict = None
-    if loaded is None:
-        return None
-    loaded_for, state_dict = loaded
-    return state_dict if loaded_for == (model_name, pretrained) else None
+    executor = ThreadPoolExecutor(max_workers=1)
+    weights = executor.submit(_load_checkpoint, path)
+    executor.shutdown(wait=False)
+    return weights
+
+
+def _load_checkpoint(path: str) -> dict:
+    if path.endswith(".safetensors"):
+        from safetensors.torch import load_file
+        return load_file(path)
+    state_dict: dict = torch.load(path, map_location="cpu", weights_only=True)
+    return state_dict
 
 
 _INIT_PATCH_LOCK = threading.RLock()
@@ -968,9 +744,12 @@ def _init_from_state_dict(
     open_clip: Any,
     model_name: str,
     pretrained: str,
-    state_dict: dict,
-) -> None:
-    """Build model on CPU and load a pre-read state dict.
+    weights: Future[dict],
+) -> bool:
+    """Build model on CPU and load the state dict being read in *weights*.
+
+    Returns False if the read or load failed; the caller then takes
+    open_clip's normal path.
 
     The pretrained config specifies model-specific normalization
     (mean/std) and resize mode.  create_model(load_weights=False)
@@ -1003,14 +782,22 @@ def _init_from_state_dict(
     # closing .to(device) a no-op; without it that call raises.
     with torch.device("meta"):
         model = _build("meta")
-    # Some checkpoints store weights in float16 (e.g. EVA02-L-14).
-    # Convert to float32 before loading so all parameters match the
-    # float32 input tensors produced by the image preprocessor.
-    state_dict = {
-        k: v.float() if v.is_floating_point() else v
-        for k, v in state_dict.items()
-    }
-    model.load_state_dict(state_dict, assign=True, strict=True)
+    try:
+        state_dict = weights.result()  # read in the background during the build
+        # Some checkpoints store weights in float16 (e.g. EVA02-L-14).
+        # Convert to float32 before loading so all parameters match the
+        # float32 input tensors produced by the image preprocessor.
+        state_dict = {
+            k: v.float() if v.is_floating_point() else v
+            for k, v in state_dict.items()
+        }
+        model.load_state_dict(state_dict, assign=True, strict=True)
+    except Exception as exc:
+        # The read failed (a truncated file, a .bin weights_only=True
+        # rejects) or the checkpoint doesn't fit (e.g. keys nested under
+        # "state_dict", which open_clip's loader unwraps).
+        log.debug("fast weight load failed, using open_clip's loader: %r", exc)
+        return False
     # A tensor the checkpoint doesn't supply (e.g. a non-persistent buffer)
     # would still be meta here, and would fail at forward time. Rebuild.
     if any(t.is_meta for t in [*model.parameters(), *model.buffers()]):
@@ -1025,3 +812,4 @@ def _init_from_state_dict(
     from open_clip.transform import PreprocessCfg, image_transform_v2
     pp_cfg = PreprocessCfg(**model.visual.preprocess_cfg)
     clip.preprocess = image_transform_v2(pp_cfg, is_train=False)
+    return True

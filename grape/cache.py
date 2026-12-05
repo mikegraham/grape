@@ -259,25 +259,6 @@ class EmbeddingCache:
                 row += 1
         return EmbeddingIndex(rows, matrix[:row])
 
-    def has_any_embedding(
-        self,
-        path: str,
-        *,
-        path_key: str | None = None,
-        file_stat: str | None = None,
-    ) -> bool:
-        """Return ``True`` if any cached embedding matches current file stat."""
-        resolved = path_key or os.path.realpath(path)
-        stat_key = _canonical_stat(file_stat or _stat_key(resolved))
-        # Can't filter file_stat in SQL: older rows store a different
-        # dev, so match on canonical form in Python instead.
-        with self._lock:
-            rows = self._conn.execute(
-                "SELECT file_stat FROM embeddings WHERE path = ?",
-                (resolved,),
-            ).fetchall()
-        return any(_canonical_stat(s) == stat_key for (s,) in rows)
-
     def not_image_index(self) -> set[tuple[str, str]]:
         """Return ``(path, file_stat)`` pairs known to be non-images."""
         with self._lock:
@@ -306,50 +287,6 @@ class EmbeddingCache:
             )
             if not self._defer_commits:
                 self._conn.commit()
-
-    def put_many(
-        self,
-        model_id: str,
-        rows: Sequence[
-            tuple[
-                str,
-                NDArray[np.float32],
-                str | None,
-                str | None,
-            ]
-        ],
-    ) -> None:
-        """Insert or replace multiple embeddings in one transaction."""
-        payload: list[tuple[str, str, str, bytes]] = []
-        for path, embedding, path_key, file_stat in rows:
-            resolved = path_key or os.path.realpath(path)
-            stat_key = file_stat or _stat_key(resolved)
-            payload.append((resolved, stat_key, model_id, embedding.tobytes()))
-        if not payload:
-            return
-        with self._lock:
-            self._conn.executemany(_INSERT, payload)
-            self._conn.commit()
-
-    def is_not_image(
-        self,
-        path: str,
-        *,
-        path_key: str | None = None,
-        file_stat: str | None = None,
-    ) -> bool:
-        """Return ``True`` if *path* was previously recorded as not an image."""
-        resolved = path_key or os.path.realpath(path)
-        with self._lock:
-            row = self._conn.execute(
-                "SELECT file_stat FROM not_images WHERE path = ?",
-                (resolved,),
-            ).fetchone()
-        if row is None:
-            return False
-        stored_stat: str = row[0]
-        stat_key = file_stat or _stat_key(resolved)
-        return _canonical_stat(stored_stat) == _canonical_stat(stat_key)
 
     def put_not_image(
         self,

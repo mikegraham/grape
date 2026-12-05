@@ -25,6 +25,7 @@ from grape.cli import (
     _like_records,
     _shell_quote,
     _show_in_webview,
+    _user_cache_dir,  # the real one: conftest patches grape.cli's
     main,
     parse_keywords,
 )
@@ -97,16 +98,13 @@ def test_import_starts_no_blas_threads_and_leaves_env_alone():
     assert out.stdout.split() == ["1", "None"]
 
 
-def test_threshold_prints_deprecation_notice(tmp_path):
-    import subprocess
-    import sys
-
-    out = subprocess.run(
-        [sys.executable, "-m", "grape", "--no-cache", "-t", "0.2",
-         "-k", "dog", str(tmp_path / "missing.jpg")],
-        capture_output=True, text=True,
-    )
-    assert "-t/--threshold is deprecated" in out.stderr
+def test_threshold_prints_deprecation_notice(tmp_path, monkeypatch):
+    image_path = tmp_path / "a.jpg"
+    Image.new("RGB", (1, 1)).save(image_path)
+    _stub_pipeline(monkeypatch)
+    _, err, code = run_main(["-t", "0.2", "-k", "dog", str(image_path)], monkeypatch)
+    assert code == 0
+    assert "-t/--threshold is deprecated" in err
 
 
 # --- parse_keywords ---
@@ -346,7 +344,7 @@ def test_show_in_webview_calls_create_window_and_start(monkeypatch):
     loaded_html: list[str] = []
     class FakeWebview:
         def __init__(self):
-            self.settings = {"OPEN_DEVTOOLS_IN_DEBUG": True}
+            self.settings = {"OPEN_DEVTOOLS_IN_DEBUG": True, "ALLOW_DOWNLOADS": False}
 
         def create_window(self, *args, **kwargs):
             calls.append(("create", args, kwargs))
@@ -374,6 +372,7 @@ def test_show_in_webview_calls_create_window_and_start(monkeypatch):
     assert calls[1][1]["debug"] is True
     assert Path(calls[1][1]["icon"]).is_file()  # shipped with the package
     assert fake_webview.settings["OPEN_DEVTOOLS_IN_DEBUG"] is False
+    assert fake_webview.settings["ALLOW_DOWNLOADS"] is True
 
 
 # --- argument validation ---
@@ -645,6 +644,7 @@ def _stub_pipeline(monkeypatch, score=0.75):
 
     def _fake_encode_keywords(
         model, score_keywords, prompt_templates, cache_context, cache,
+        images_to_encode,
     ):
         return object()
 
@@ -905,6 +905,7 @@ def test_ensemble_prompts_uses_default_template_set(tmp_path, monkeypatch):
 
     def _fake_encode_keywords(
         model, score_keywords, prompt_templates, cache_context, cache,
+        images_to_encode,
     ):
         captured["prompt_templates"] = prompt_templates
         return object()
@@ -931,6 +932,7 @@ def test_ensemble_prompts_custom_templates_override_default(tmp_path, monkeypatc
 
     def _fake_encode_keywords(
         model, score_keywords, prompt_templates, cache_context, cache,
+        images_to_encode,
     ):
         captured["prompt_templates"] = prompt_templates
         return object()
@@ -963,7 +965,10 @@ def test_encode_keywords_rejects_prompts_averaging_to_zero():
             return {"a x": emb, "b x": -emb}
 
     with pytest.raises(ValueError, match="average to zero"):
-        _encode_keywords(object(), ["x"], ["a {}", "b {}"], ("m", None), _Cache())
+        _encode_keywords(
+            object(), ["x"], ["a {}", "b {}"], ("m", None), _Cache(),
+            images_to_encode=False,
+        )
 
 
 # --- cached model_id vs. the HF cache on disk (issue #14) ---
@@ -978,8 +983,7 @@ def hub(tmp_path, monkeypatch):
 
     root = tmp_path / "hub"
     root.mkdir()
-    monkeypatch.setenv("HUGGINGFACE_HUB_CACHE", str(root))
-    monkeypatch.delenv("HF_HOME", raising=False)
+    monkeypatch.setenv("HF_HUB_CACHE", str(root))
     monkeypatch.setattr(
         grape.model, "resolve_model_id",
         lambda *a: pytest.fail("cached run must not resolve via torch"),
@@ -1158,6 +1162,7 @@ def test_encode_keywords_post_load_mismatch_warns_and_uses_loaded_id(caplog):
     with caplog.at_level("WARNING", logger="grape"):
         out = _encode_keywords(
             _Model(), ["dog"], ["a {}"], ("org/repo@old", None), cache,
+            images_to_encode=True,
         )
 
     assert out.shape == (1, 2)
@@ -2145,7 +2150,6 @@ def test_score_all_encode_reuses_scan_stat():
 
     assert table.paths == ["link.png"]
     assert cache.calls == [
-        ("get", "link.png", "/real/a.png", "stat-a"),
         ("put", "link.png", "/real/a.png", "stat-a"),
     ]
 
@@ -2283,6 +2287,16 @@ def test_cached_only_conflicts_with_no_cache(monkeypatch, capsys):
     assert "mutually exclusive" in capsys.readouterr().err
 
 
+@pytest.mark.parametrize("top", ["0", "-3"])
+def test_top_must_be_positive(monkeypatch, capsys, top):
+    from grape.cli import main
+
+    monkeypatch.setattr(sys, "argv", ["grape", "-k", "dog", "-n", top, "."])
+    with pytest.raises(SystemExit):
+        main()
+    assert "-n/--top must be at least 1" in capsys.readouterr().err
+
+
 def test_show_in_webview_returns_selection_reported_by_page(monkeypatch):
     """The page calls js_api.set_selected as clicks change the selection;
     whatever it last reported is returned once the window closes."""
@@ -2330,8 +2344,6 @@ def test_ensemble_prompts_rejects_template_without_exactly_one_slot(
 def test_user_cache_dir_matches_platformdirs(monkeypatch, xdg):
     """The Linux shortcut must give exactly platformdirs' answer."""
     from platformdirs import user_cache_dir
-
-    from grape.cli import _user_cache_dir
 
     if xdg is None:
         monkeypatch.delenv("XDG_CACHE_HOME", raising=False)

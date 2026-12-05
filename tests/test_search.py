@@ -7,37 +7,35 @@ import pytest
 from PIL import Image
 
 from grape.cache import EmbeddingCache
-from grape.search import find_images, iter_image_records, score_image
+from grape.search import iter_image_records
+
+
+def _scan(directory, recursive=False, cache=None):
+    return [r.path for r in iter_image_records(directory, recursive, cache)]
 
 
 def test_finds_images(fixtures_dir):
-    images = find_images(str(fixtures_dir), recursive=False)
+    images = _scan(str(fixtures_dir), recursive=False)
     names = {os.path.basename(p) for p in images}
     assert "dog.jpg" in names
     assert "cat.jpg" in names
 
 
 def test_recursive_finds_subdirs(fixtures_dir):
-    images = find_images(str(fixtures_dir), recursive=True)
+    images = _scan(str(fixtures_dir), recursive=True)
     names = {os.path.basename(p) for p in images}
     assert "sunset.jpg" in names
 
 
 def test_non_recursive_skips_subdirs(fixtures_dir):
-    images = find_images(str(fixtures_dir), recursive=False)
+    images = _scan(str(fixtures_dir), recursive=False)
     names = {os.path.basename(p) for p in images}
     assert "sunset.jpg" not in names
 
 
 def test_nonexistent_dir():
-    images = find_images("/tmp/nonexistent_dir_grape_test")
+    images = _scan("/tmp/nonexistent_dir_grape_test")
     assert images == []
-
-
-def test_returns_sorted(fixtures_dir):
-    images = find_images(str(fixtures_dir), recursive=False)
-    names = [os.path.basename(p) for p in images]
-    assert names == sorted(names)
 
 
 def test_scan_lists_every_file_without_opening(tmp_path, monkeypatch):
@@ -51,7 +49,7 @@ def test_scan_lists_every_file_without_opening(tmp_path, monkeypatch):
         pytest.fail("the scan must not open files")
 
     monkeypatch.setattr("PIL.Image.open", _fail_open)
-    names = {os.path.basename(p) for p in find_images(str(tmp_path))}
+    names = {os.path.basename(p) for p in _scan(str(tmp_path))}
     assert names == {"photo.dat", "fake.jpg", "notes.txt"}
 
 
@@ -67,7 +65,7 @@ def test_iter_image_records_includes_cache_keys(tmp_path):
     assert isinstance(record.file_stat, str)
 
 
-# --- find_images with cache ---
+# --- scanning with a cache ---
 
 def test_scan_skips_files_recorded_as_not_images(tmp_path):
     lib = tmp_path / "lib"
@@ -76,9 +74,9 @@ def test_scan_skips_files_recorded_as_not_images(tmp_path):
     (lib / "data.bin").write_bytes(b"not an image")
 
     cache = EmbeddingCache(tmp_path / "test.db")
-    assert len(find_images(str(lib), cache=cache)) == 2
+    assert len(_scan(str(lib), cache=cache)) == 2
     cache.put_not_image(lib / "data.bin")  # as _score_all does
-    images = find_images(str(lib), cache=cache)
+    images = _scan(str(lib), cache=cache)
     assert {os.path.basename(p) for p in images} == {"real.jpg"}
     cache.close()
 
@@ -93,10 +91,10 @@ def test_scan_retries_recorded_non_image_once_it_changes(tmp_path):
 
     cache = EmbeddingCache(tmp_path / "test.db")
     cache.put_not_image(bad)
-    assert find_images(str(lib), cache=cache) == []
+    assert _scan(str(lib), cache=cache) == []
 
     Image.new("RGB", (1, 1)).save(bad, format="PNG")
-    assert len(find_images(str(lib), cache=cache)) == 1
+    assert len(_scan(str(lib), cache=cache)) == 1
     cache.close()
 
 
@@ -110,7 +108,7 @@ def test_recursive_symlink_cycle_terminates(tmp_path):
     (sub_b / "loop").symlink_to(sub_a)
     Image.new("RGB", (1, 1)).save(sub_a / "img.jpg", format="JPEG")
 
-    images = find_images(str(tmp_path), recursive=True)
+    images = _scan(str(tmp_path), recursive=True)
     # The image should appear exactly once, not infinitely.
     names = [os.path.basename(p) for p in images]
     assert names.count("img.jpg") == 1
@@ -169,7 +167,7 @@ def test_scan_closes_directory_fds(tmp_path):
 def test_scan_lists_broken_and_non_image_fixtures(fixtures_dir):
     """truncated.jpg and not_an_image.mp4 are candidates; encoding finds
     out they aren't images (see test_load_frames_rejects_truncated_jpeg)."""
-    images = find_images(str(fixtures_dir), recursive=False)
+    images = _scan(str(fixtures_dir), recursive=False)
     names = {os.path.basename(p) for p in images}
     assert {"truncated.jpg", "not_an_image.mp4"} <= names
 
@@ -194,55 +192,3 @@ def test_not_image_takes_priority_over_image_hit(tmp_path):
     records = list(iter_image_records(str(scan_dir), cache=cache))
     assert len(records) == 0, "not_image should take priority over image_hit"
     cache.close()
-
-
-def test_encode_keyword_embeddings_empty_templates_raises():
-    """Empty prompt_templates list raises ValueError."""
-    from grape.search import _encode_keyword_embeddings
-    with pytest.raises(ValueError, match="must not be empty"):
-        _encode_keyword_embeddings(None, ["dog"], "a photo of {}", [])
-
-
-def test_score_image_prompt_ensemble_averages_templates(tmp_path):
-    """Prompt ensembling should average text embeddings per keyword."""
-
-    class DummyModel:
-        def encode_texts(self, texts):
-            table = {
-                "a photo of a dog": [1.0, 0.0],
-                "a close-up photo of a dog": [0.0, 1.0],
-            }
-            return np.array([table[t] for t in texts], dtype=np.float32)
-
-        def encode_image(self, _):
-            return np.array([[1.0, 0.0]], dtype=np.float32)
-
-    image_path = tmp_path / "x.jpg"
-    image_path.write_bytes(b"unused")
-    result = score_image(
-        DummyModel(),
-        image_path,
-        ["dog"],
-        prompt_templates=["a photo of a {}", "a close-up photo of a {}"],
-    )
-    assert result.score == pytest.approx(2 ** -0.5, rel=1e-5)
-
-
-def test_score_images_skips_syntaxerror(tmp_path):
-    """PIL raises SyntaxError for some corrupt files; skip them like OSError."""
-    from grape.search import score_images
-
-    class DummyModel:
-        def encode_texts(self, texts):
-            return np.array([[1.0, 0.0]] * len(texts), dtype=np.float32)
-
-        def encode_image(self, path):
-            if path.endswith("bad.png"):
-                raise SyntaxError("Not a PNG file")
-            return np.array([[1.0, 0.0]], dtype=np.float32)
-
-    good, bad = tmp_path / "good.jpg", tmp_path / "bad.png"
-    good.write_bytes(b"unused")
-    bad.write_bytes(b"unused")
-    results = score_images(DummyModel(), [good, bad], ["dog"], quiet=True)
-    assert [r.path for r in results] == [str(good)]

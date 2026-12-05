@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import argparse
 import faulthandler
-import importlib.util
 import logging
 import os
 import shlex
@@ -21,7 +20,7 @@ from typing import TYPE_CHECKING, Any
 # for a ~4ms matmul. It reads this only at load, so set it just for numpy.
 _blas_threads = os.environ.get("OPENBLAS_NUM_THREADS")
 os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
-import numpy  # noqa: E402, F401, ICN001
+import numpy as np  # noqa: E402
 
 if _blas_threads is None:
     del os.environ["OPENBLAS_NUM_THREADS"]
@@ -37,7 +36,6 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
     import jinja2
-    import numpy as np
     from numpy.typing import NDArray
 
     from grape.cache import EmbeddingCache, EmbeddingIndex
@@ -87,9 +85,11 @@ _HTML_TEMPLATE_TEXT = """
     .result img { cursor: pointer; }
     .result.selected img { outline: 4px solid #2a7ae2; outline-offset: -4px; }
     .pick { margin: 0; }
+    #find { position: fixed; top: 8px; right: 8px; z-index: 1; }
   </style>
 </head>
 <body>
+  <input id="find" type="search" placeholder="Find" hidden>
   <p class="meta">{{ count }} image(s) for {{ keywords }}</p>
   {% for row in rows %}
   <div class="result" data-path="{{ row.path_text }}">
@@ -113,6 +113,22 @@ _HTML_TEMPLATE_TEXT = """
       const paths = [...document.querySelectorAll(".result.selected")]
         .map((r) => r.dataset.path);
       if (window.pywebview) window.pywebview.api.set_selected(paths);
+    });
+
+    // Ctrl+F: the window has no find bar of its own on Linux or macOS.
+    // Enter finds the next match (Shift+Enter the previous), Esc closes.
+    const find = document.getElementById("find");
+    document.addEventListener("keydown", (e) => {
+      if ((e.ctrlKey || e.metaKey) && e.key === "f") {
+        e.preventDefault();
+        find.hidden = false;
+        find.select();
+      } else if (e.key === "Escape") {
+        find.hidden = true;
+      }
+    });
+    find.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") window.find(find.value, false, e.shiftKey, true);
     });
   </script>
 </body>
@@ -183,6 +199,12 @@ def _os_reason(e: OSError) -> str:
 # ---------------------------------------------------------------------------
 
 
+# Up to this many prompts, encoding them in NumPy beats loading torch
+# (~0.5-1 s per prompt in NumPy against ~6 s to load torch and the model;
+# measured with the default model, SigLIP2-L).
+FAST_TEXT_MAX_PROMPTS = 8
+
+
 class _LazyModel:
     """Deferred model loader: imports torch/open_clip only on first use.
 
@@ -195,7 +217,7 @@ class _LazyModel:
         self, model_name: str, pretrained: str, quiet: bool,
         cache: EmbeddingCache | None = None,
     ) -> None:
-        self._model_name = model_name
+        self.model_name = model_name
         self._pretrained = pretrained
         self._quiet = quiet
         self._cache = cache
@@ -209,16 +231,13 @@ class _LazyModel:
                     # Before importing torch, so the read overlaps it.
                     if self._cache is not None:
                         model_id = self._cache.get_model_id(
-                            self._model_name, self._pretrained,
+                            self.model_name, self._pretrained,
                         )
                         if model_id is not None:
                             _start_reading_weights(model_id)
                     import grape.model
-                    grape.model.preload_weights(
-                        self._model_name, self._pretrained,
-                    )
                     self._model = grape.model.CLIPModel(
-                        model_name=self._model_name,
+                        model_name=self.model_name,
                         pretrained=self._pretrained,
                         quiet=self._quiet,
                     )
@@ -258,6 +277,7 @@ def _encode_keywords(
     prompt_templates: list[str],
     cache_context: tuple[str | None, EmbeddingIndex | None],
     cache: EmbeddingCache | None,
+    images_to_encode: bool,
 ) -> NDArray[np.float32]:
     """Encode keyword prompts into text embeddings.
 
@@ -267,8 +287,12 @@ def _encode_keywords(
 
     With ensembling, each keyword produces N prompts.  We cache each
     prompt individually, then average + renormalize per keyword.
+
+    When no images need encoding (*images_to_encode* false), a few new
+    prompts are encoded in NumPy (grape.textfast): a search for a new
+    keyword over an indexed library then never imports torch. Otherwise
+    torch loads for the images anyway, and encodes the text too.
     """
-    import numpy as np
 
     model_id = cache_context[0] if cache_context else None
 
@@ -291,29 +315,38 @@ def _encode_keywords(
     )
 
     if uncached_prompts:
-        # Encode only uncached prompts through the model.
-        fresh = model.encode_texts(uncached_prompts)
+        encoder = None
+        few = len(uncached_prompts) <= FAST_TEXT_MAX_PROMPTS
+        if few and not images_to_encode and model_id is not None:
+            from grape.textfast import text_encoder
+            encoder = text_encoder(model.model_name, model_id)
+        if encoder is not None:
+            # It read model_id's own weight file, so model_id stands.
+            log.debug("text: encoded without torch")
+            fresh = encoder(uncached_prompts)
+        else:
+            fresh = model.encode_texts(uncached_prompts)
 
-        # Now that the model is loaded, verify our cached model_id is
-        # still correct. _refresh_model_id already reconciled it with the
-        # disk, so a mismatch here means the weights were downloaded just
-        # now (bare id -> @commit) or the HF cache moved under us.
-        real_model_id = model.model_id()
-        if model_id is not None and real_model_id != model_id:
-            if real_model_id.startswith(model_id + "@"):
-                # Format migration: bare hf_hub path gained a @commit suffix.
-                # Rename all existing cache entries so they don't need
-                # to be recomputed.
-                log.debug("migrating model_id %r -> %r", model_id, real_model_id)
-                if cache is not None:
-                    cache.rename_model_id(model_id, real_model_id)
-            else:
-                log.warning(
-                    "model_id changed after load: cached %r, loaded %r;"
-                    " new embeddings are stored under the loaded id",
-                    model_id, real_model_id,
-                )
-        model_id = real_model_id
+            # Now that the model is loaded, verify our cached model_id is
+            # still correct. _refresh_model_id already reconciled it with the
+            # disk, so a mismatch here means the weights were downloaded just
+            # now (bare id -> @commit) or the HF cache moved under us.
+            real_model_id = model.model_id()
+            if model_id is not None and real_model_id != model_id:
+                if real_model_id.startswith(model_id + "@"):
+                    # Format migration: bare hf_hub path gained a @commit suffix.
+                    # Rename all existing cache entries so they don't need
+                    # to be recomputed.
+                    log.debug("migrating model_id %r -> %r", model_id, real_model_id)
+                    if cache is not None:
+                        cache.rename_model_id(model_id, real_model_id)
+                else:
+                    log.warning(
+                        "model_id changed after load: cached %r, loaded %r;"
+                        " new embeddings are stored under the loaded id",
+                        model_id, real_model_id,
+                    )
+            model_id = real_model_id
 
         new_pairs: list[tuple[str, NDArray[np.float32]]] = []
         for i, prompt in enumerate(uncached_prompts):
@@ -324,7 +357,7 @@ def _encode_keywords(
             cache.put_text_embeddings(model_id, new_pairs)
 
     # Reassemble per-keyword embeddings: average across templates,
-    # then L2-normalize (same logic as _encode_keyword_embeddings).
+    # then L2-normalize.
     n_templates = len(prompt_templates)
     keyword_embs: list[NDArray[np.float32]] = []
     for kw in score_keywords:
@@ -387,7 +420,6 @@ def _encode_like_images(
     A reference PIL can't decode is a hard error (``GrapeError``), for
     the same reason _like_records rejects a missing one.
     """
-    import numpy as np
     model_id, _index = cache_context
     embeddings = []
     for record in like_records:
@@ -413,7 +445,7 @@ def _encode_like_images(
             raise GrapeError(f"{p}: {_os_reason(e)}") from e
         if cache is not None:
             # The model is loaded now, so use its real id like
-            # _get_embedding does, not the cheap cached one.
+            # _encode_and_cache does, not the cheap cached one.
             cache.put(
                 p, model.model_id(), emb,
                 path_key=record.path_key, file_stat=record.file_stat,
@@ -427,7 +459,6 @@ def _combine_query_embeddings(
     like_emb: NDArray[np.float32] | None,
 ) -> NDArray[np.float32]:
     """Stack text and --like image query embeddings into one matrix."""
-    import numpy as np
     parts = [e for e in (text_emb, like_emb) if e is not None]
     return np.vstack(parts)
 
@@ -680,9 +711,8 @@ def _score_all(
     *get_query* is only called once the new images are encoded, so image
     encoding doesn't wait for the keywords to be encoded.
     """
-    import numpy as np
 
-    from grape.search import ENCODE_BATCH_SIZE, _get_embeddings
+    from grape.search import ENCODE_BATCH_SIZE, _encode_and_cache
 
     image_emb, cached_rows, cached_items, uncached_items = prepared
 
@@ -717,7 +747,7 @@ def _score_all(
             with cache.deferred_commits() if cache is not None else nullcontext():
                 # Key by the scan's stat: if the file changes mid-encode, the
                 # next run re-encodes instead of trusting a stale embedding.
-                embeddings = _get_embeddings(model, chunk, cache)
+                embeddings = _encode_and_cache(model, chunk, cache)
                 for item, img_emb in zip(chunk, embeddings, strict=True):
                     if isinstance(img_emb, OSError) and img_emb.errno is not None:
                         # Unreadable (permissions, deleted mid-run): skip it
@@ -773,7 +803,6 @@ def _filter_and_sort(
 
     Runs on the main thread after the executor finishes.
     """
-    import numpy as np
 
     if not table.paths:
         # Checked after encoding: the scan lists candidates, and only
@@ -811,7 +840,6 @@ def _scored_images(
     like_paths: list[str],
 ) -> list[ScoredImage]:
     """Per-query score breakdown of each ranked image, for -s/-v/--view."""
-    import numpy as np
 
     table = ranking.table
     labels = keywords + [f"not:{kw}" for kw in exclude_keywords]
@@ -975,7 +1003,6 @@ def _combined_scores(
 
     Columns of ``sims`` are ordered as in ``ScoreTable``.
     """
-    import numpy as np
 
     sims64 = sims.astype(np.float64)
     exclude = slice(n_include, n_include + n_exclude)
@@ -1060,6 +1087,8 @@ def _show_in_webview(html_doc: str, verbose: bool = False) -> list[str]:
         # context menu (Copy Image, Save As) -- all backends hardcode the
         # coupling. OPEN_DEVTOOLS_IN_DEBUG=False keeps the inspector hidden.
         webview.settings["OPEN_DEVTOOLS_IN_DEBUG"] = False
+        # Right-click > Save Image As is a download, off by default.
+        webview.settings["ALLOW_DOWNLOADS"] = True
         webview.create_window(
             "grape results",
             url=html_path.as_uri(),
@@ -1114,7 +1143,9 @@ def _user_cache_dir() -> str:
     """
     if sys.platform.startswith("linux"):
         base = os.environ.get("XDG_CACHE_HOME", "").strip()
-        return os.path.join(base or os.path.expanduser("~/.cache"), "grape")
+        if not base:  # unset or empty
+            base = os.path.expanduser("~/.cache")
+        return os.path.join(base, "grape")
     from platformdirs import user_cache_dir
     return user_cache_dir("grape")
 
@@ -1222,20 +1253,15 @@ def _build_parser() -> argparse.ArgumentParser:
         help="NUL after each path instead of newline; paths unquoted"
              " (works with -s/-v like grep -Z, and with --view)",
     )
-    _has_view_deps = (
-        importlib.util.find_spec("webview") is not None
-        and importlib.util.find_spec("jinja2") is not None
+    parser.add_argument(
+        "--view",
+        action="store_true",
+        help="open results in a graphical window"
+             " (HTML grid with thumbnails); click images to select"
+             " them, and their paths are printed when the window"
+             " closes, shell-quoted on one line (NUL-terminated with"
+             " -print0)",
     )
-    if _has_view_deps:
-        parser.add_argument(
-            "--view",
-            action="store_true",
-            help="open results in a graphical window"
-                 " (HTML grid with thumbnails); click images to select"
-                 " them, and their paths are printed when the window"
-                 " closes, shell-quoted on one line (NUL-terminated with"
-                 " -print0)",
-        )
 
     # -- Configuration -------------------------------------------------------
     default_cache = os.path.join(_user_cache_dir(), "embeddings.db")
@@ -1255,8 +1281,8 @@ def _build_parser() -> argparse.ArgumentParser:
         "--cached-only",
         action="store_true",
         default=False,
-        help="skip images with no cached embedding (never loads the model"
-             " to encode images)",
+        help="search only the images already in the cache (--like images"
+             " are still encoded)",
     )
     parser.add_argument(
         "--model",
@@ -1374,11 +1400,21 @@ def _run_pipeline(
         )
         f_scan = ex.submit(_scan_files, path_args, recursive, cache)
 
-        # Text keyword embeddings (None when no text keywords).
+        # vstack of cached embeddings; overlaps with model load + encoding.
+        f_prepared = ex.submit(
+            lambda: _prepare_cached_embeddings(
+                f_scan.result(), f_cache_ctx.result(), cached_only,
+            ),
+        )
+
+        # Text keyword embeddings (None when no text keywords). Waits for
+        # the scan: unless there are new images to encode (prepared[3]),
+        # the text is encoded without loading torch.
         f_text_emb = ex.submit(
             lambda: _encode_keywords(
                 f_model.result(), score_keywords, prompt_templates,
                 f_cache_ctx.result(), cache,
+                images_to_encode=bool(f_prepared.result()[3]),
             ),
         ) if score_keywords else None
         # --like image embeddings (None when no --like). Depends on
@@ -1393,12 +1429,6 @@ def _run_pipeline(
             lambda: _combine_query_embeddings(
                 f_text_emb.result() if f_text_emb is not None else None,
                 f_like_emb.result() if f_like_emb is not None else None,
-            ),
-        )
-        # vstack of cached embeddings; overlaps with model load + encoding.
-        f_prepared = ex.submit(
-            lambda: _prepare_cached_embeddings(
-                f_scan.result(), f_cache_ctx.result(), cached_only,
             ),
         )
         # Image encoding needs only the model; scoring waits for the query.
@@ -1482,9 +1512,10 @@ def _stub_imports_HACK() -> None:
         sys.modules[name] = module
 
     # HF text towers; plain CLIP and SigLIP don't need them. (Not CoCa's
-    # module: open_clip 4 imports from it, and stubbing it saved nothing.)
+    # or timm's modules: open_clip 4 imports from the first and imports
+    # timm elsewhere anyway, so stubbing them saved nothing, and a timm
+    # stub broke loading a timm-based model, like the default, later on.)
     stub("transformers")
-    stub("open_clip.timm_model", TimmModel=None)
 
     # torchvision.ops pulls in torch._dynamo and sympy (~1.3 s), and grape
     # never calls torch.compile. torch uses `disable` as a decorator.
@@ -1522,6 +1553,8 @@ def main() -> None:
         parser.error("at least one of -k/--keywords or --like is required")
     if args.cached_only and args.no_cache:
         parser.error("--cached-only and --no-cache are mutually exclusive")
+    if args.top is not None and args.top < 1:
+        parser.error("-n/--top must be at least 1")
 
     # Before opening the cache: a mistyped path shouldn't create or touch it.
     try:
@@ -1530,7 +1563,7 @@ def main() -> None:
         print(f"grape: {e}", file=sys.stderr)
         sys.exit(1)
 
-    # Open cache before scanning so find_images can skip files
+    # Open cache before scanning so iter_image_records can skip files
     # already known not to be images.
     cache_cm: AbstractContextManager[EmbeddingCache | None]
     if not args.no_cache:
@@ -1589,7 +1622,7 @@ def main() -> None:
                 scores=args.scores,
                 verbose=args.verbose,
                 print0=args.print0,
-                view=getattr(args, "view", False),
+                view=args.view,
             )
         except GrapeError as e:
             # From the main thread, or an executor worker via .result().

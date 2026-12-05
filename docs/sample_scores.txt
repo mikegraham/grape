@@ -1,5 +1,5 @@
-0.274  tests/fixtures/dog.jpg
-0.261  tests/fixtures/wolves.jpg
-0.208  tests/fixtures/dovetail.jpg
-0.205  tests/fixtures/cat.jpg
-0.203  tests/fixtures/beach.jpg
+0.117  tests/fixtures/dog.jpg
+0.074  tests/fixtures/wolves.jpg
+0.051  tests/fixtures/cat.jpg
+0.024  tests/fixtures/beach.jpg
+0.019  tests/fixtures/blacksmith.jpg

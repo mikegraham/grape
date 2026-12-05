@@ -9,24 +9,22 @@ from types import SimpleNamespace
 import pytest
 
 from grape.model import (
-    _has_cached_weights,
+    _cached_weight_path,
     _suppress_open_clip_no_weights_warning,
-    _temporary_env,
-    _temporary_hf_hub_offline,
 )
 
 
-def test_has_cached_weights_false_without_hf_repo(monkeypatch):
+def test_cached_weight_path_none_without_hf_repo(monkeypatch):
     monkeypatch.setattr(
         "grape.model._import_open_clip",
         lambda **_kwargs: SimpleNamespace(
             get_pretrained_cfg=lambda *_args, **_kw: {},
         ),
     )
-    assert _has_cached_weights("ViT-B-16", "laion2b_s34b_b88k") is False
+    assert _cached_weight_path("ViT-B-16", "laion2b_s34b_b88k") is None
 
 
-def test_has_cached_weights_true_when_any_file_cached(monkeypatch):
+def test_cached_weight_path_finds_cached_file(monkeypatch):
     monkeypatch.setattr(
         "grape.model._import_open_clip",
         lambda **_kwargs: SimpleNamespace(
@@ -41,28 +39,9 @@ def test_has_cached_weights_true_when_any_file_cached(monkeypatch):
             else None
         ),
     )
-    assert _has_cached_weights("ViT-B-16", "laion2b_s34b_b88k") is True
-
-
-def test_temporary_env_sets_and_restores_missing_var(monkeypatch):
-    monkeypatch.delenv("GRAPE_TEST_ENV", raising=False)
-    with _temporary_env("GRAPE_TEST_ENV", "new"):
-        assert os.environ["GRAPE_TEST_ENV"] == "new"
-    assert "GRAPE_TEST_ENV" not in os.environ
-
-
-def test_temporary_env_restores_existing_var(monkeypatch):
-    monkeypatch.setenv("GRAPE_TEST_ENV", "old")
-    with _temporary_env("GRAPE_TEST_ENV", "new"):
-        assert os.environ["GRAPE_TEST_ENV"] == "new"
-    assert os.environ["GRAPE_TEST_ENV"] == "old"
-
-
-def test_temporary_hf_hub_offline_sets_and_restores(monkeypatch):
-    monkeypatch.setenv("HF_HUB_OFFLINE", "0")
-    with _temporary_hf_hub_offline():
-        assert os.environ["HF_HUB_OFFLINE"] == "1"
-    assert os.environ["HF_HUB_OFFLINE"] == "0"
+    assert _cached_weight_path("ViT-B-16", "laion2b_s34b_b88k") == (
+        "/tmp/cached-model.bin"
+    )
 
 
 # --- _suppress_open_clip_no_weights_warning ---
@@ -233,16 +212,17 @@ def test_fast_hf_tokenizer_matches_open_clip_hf_tokenizer(tmp_path):
 
 def test_model_needs_transformers_only_without_fast_tokenizer(monkeypatch):
     import grape.model as gm
+    import grape.openclip_files
 
     cached = {"tokenizer.json", "tokenizer_config.json"}
     monkeypatch.setattr(
-        gm, "_cached_file_from_repo",
+        grape.openclip_files, "cached_file_from_repo",
         lambda repo, fn: f"/snap/{fn}" if fn in cached else None,
     )
 
     def needs(text_cfg):
         monkeypatch.setattr(
-            gm, "_builtin_model_config", lambda _name: {"text_cfg": text_cfg},
+            gm, "builtin_model_config", lambda _name: {"text_cfg": text_cfg},
         )
         return gm._model_needs_transformers("m")
 
@@ -402,8 +382,7 @@ def test_import_open_clip_falls_back_when_stubs_break_import(
 
     def fake_import(name):
         assert name == "open_clip"
-        timm = sys.modules.get("open_clip.timm_model")
-        stubbed = timm is not None and getattr(timm, "__file__", None) is None
+        stubbed = gm._is_stub(sys.modules.get("transformers"))
         calls.append("stubbed" if stubbed else "plain")
         if stubbed:
             sys.modules["open_clip.mammut_model"] = SimpleNamespace()  # half-import
@@ -418,11 +397,11 @@ def test_import_open_clip_falls_back_when_stubs_break_import(
     monkeypatch.setattr(gm, "_open_clip_module", None)
     monkeypatch.setattr(gm, "_open_clip_fast_path", False)
     monkeypatch.setattr(gm.importlib, "import_module", fake_import)
-    monkeypatch.setattr(gm, "_model_needs_timm", lambda _name: False)
     if cli:
+        sys.modules.pop("transformers", None)  # an earlier test's real one
         grape.cli._stub_imports_HACK()
 
-    assert gm._import_open_clip(use_transformers=False, model_name="X") is real
+    assert gm._import_open_clip(use_transformers=False) is real
     assert calls == expected
     assert "open_clip.mammut_model" not in sys.modules
     assert gm._open_clip_fast_path is False
@@ -436,30 +415,6 @@ def test_load_frames_rejects_truncated_jpeg(fixtures_dir):
     with pytest.raises(OSError) as info:
         list(_load_frames(str(fixtures_dir / "truncated.jpg")))
     assert info.value.errno is None
-
-
-def test_preloaded_weights_go_only_to_the_model_they_were_read_for(monkeypatch):
-    """Two checkpoints of one architecture both pass load_state_dict(strict=
-    True), so a preload for another model must never be handed over."""
-    import threading
-
-    import grape.model as gm
-
-    def preloaded(model_name, pretrained):
-        done = threading.Thread(target=lambda: None)
-        done.start()
-        done.join()
-        monkeypatch.setattr(gm, "_preload_thread", done)
-        monkeypatch.setattr(
-            gm, "_preloaded_state_dict", ((model_name, pretrained), {"w": 1}),
-        )
-
-    preloaded("ViT-X", "laion")
-    assert gm._take_preloaded_state_dict("ViT-X", "openai") is None
-    assert gm._preloaded_state_dict is None, "a mismatched preload is dropped"
-
-    preloaded("ViT-X", "laion")
-    assert gm._take_preloaded_state_dict("ViT-X", "laion") == {"w": 1}
 
 
 def test_load_frames_decodes_heic(tmp_path):
@@ -607,9 +562,25 @@ def test_load_frames_drafts_large_jpegs_to_twice_the_size(tmp_path):
 
 @pytest.mark.parametrize("cpus, threads", [(8, 6), (6, 4), (4, 3), (1, 1)])
 def test_cpu_threads_leave_a_quarter_free(monkeypatch, cpus, threads):
-    from grape.model import _cpu_threads
+    from grape.cpus import cpu_threads
 
     monkeypatch.setattr(
         os, "sched_getaffinity", lambda _pid: set(range(cpus)), raising=False,
     )
-    assert _cpu_threads() == threads
+    assert cpu_threads() == threads
+
+
+def test_autocast_takes_an_indexed_device():
+    """GRAPE_DEVICE=cuda:1 must not break autocast, which wants "cuda"."""
+    import contextlib
+    import warnings
+    from types import SimpleNamespace
+
+    import grape.model as gm
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")  # "CUDA is not available" on CPU CI
+        ctx = gm.CLIPModel._autocast(SimpleNamespace(device="cuda:1"))
+    assert ctx.device == "cuda"
+    cpu = gm.CLIPModel._autocast(SimpleNamespace(device="cpu:0"))
+    assert isinstance(cpu, contextlib.nullcontext)

@@ -25,8 +25,13 @@ classifiers = [
     "Topic :: Multimedia :: Graphics",
 ]
 dependencies = [
-    "open-clip-torch>=2.24.0",
-    "torch>=2.0.0",
+    # 2.31 added SigLIP 2; grape patches open_clip internals, so stay below 5.
+    "open-clip-torch>=2.31.0,<5",
+    # load_state_dict(assign=True) needs 2.1.
+    "torch>=2.1.0",
+    "numpy>=1.21",
+    "huggingface-hub>=0.26.0",
+    "safetensors>=0.4.1",
     "Pillow>=9.0.0",
     "pillow-heif>=1.0",
     "platformdirs>=3.0",
@@ -34,13 +39,13 @@ dependencies = [
     "transformers>=4.49.0",
     "tokenizers>=0.21",
     "sentencepiece>=0.2.0",
+    "ftfy>=6.1",
+    "threadpoolctl>=3.1",
     "Jinja2>=3.1",
     "pywebview>=6.1",
 ]
 
 [project.optional-dependencies]
-# Compatibility alias: view deps are now installed by default.
-view = []
 dev = [
     "pytest>=7.0",
     "pytest-cov>=4.0",
