@@ -10,7 +10,7 @@ import signal
 import sys
 import threading
 import types
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_EXCEPTION, Future, ThreadPoolExecutor, wait
 from contextlib import AbstractContextManager, closing, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
@@ -558,6 +558,13 @@ def _expand_stdin_paths(path_args: list[str]) -> list[str]:
     return expanded
 
 
+def _check_paths(path_args: list[str]) -> None:
+    """Fail on a missing search path before any model work starts."""
+    for p in path_args:
+        if not os.path.isfile(p) and not os.path.isdir(p):
+            raise GrapeError(f"{p}: No such file or directory")
+
+
 def _scan_files(
     path_args: list[str],
     recursive: bool,
@@ -571,7 +578,6 @@ def _scan_files(
     """
     not_image_hits = cache.not_image_index() if cache is not None else None
     items: list[ImageRecord] = []
-    error_message: str | None = None
 
     for p in path_args:
         # Use os.path here, not pathlib: pathlib normalizes "./" away,
@@ -596,13 +602,11 @@ def _scan_files(
                 not_image_hits=not_image_hits,
             ))
             continue
-        error_message = f"grape: {p}: No such file or directory"
-        break
+        # _check_paths saw it, so it was removed since: skip it.
+        print(f"grape: {p}: No such file or directory", file=sys.stderr)
 
     log.debug("scan_files: %d candidate files", len(items))
-    return items, ScanReport(
-        image_count=len(items), error_message=error_message,
-    )
+    return items, ScanReport(image_count=len(items))
 
 
 def _prepare_cached_embeddings(
@@ -756,17 +760,14 @@ def _filter_and_sort(
     top: int | None,
     quiet: bool,
 ) -> Ranking:
-    """Rank, apply threshold and top-N, and validate scan status.
+    """Rank, and apply threshold and top-N.
 
     Runs on the main thread after the executor finishes.
     """
     import numpy as np
 
-    table, scan_done = score_result
+    table, _scan_done = score_result
 
-    if scan_done.error_message:
-        print(scan_done.error_message, file=sys.stderr)
-        sys.exit(1)
     if not table.paths:
         # Checked after encoding: the scan lists candidates, and only
         # decoding shows which files are images.
@@ -884,7 +885,6 @@ def _emit(
 @dataclass
 class ScanReport:
     image_count: int
-    error_message: str | None = None
 
 
 @dataclass
@@ -1357,13 +1357,15 @@ def _run_pipeline(
     """Run the full CLI pipeline on a small ThreadPoolExecutor."""
     # Cheap usage errors first, before any thread or model starts.
     like_records = _like_records(like_paths)
+    _check_paths(path_args)
     # Each dependent task is wrapped in a closure that calls .result()
     # on its inputs -- the executor schedules Futures, workers blocked
     # on .result() don't consume CPU. max_workers=4 covers the model,
     # cache index + scan, query encoding and scoring branches;
     # higher counts left idle threads competing during the encode loop
     # and added ~9% to cold-large wall time.
-    with ThreadPoolExecutor(max_workers=4, thread_name_prefix="grape") as ex:
+    ex = ThreadPoolExecutor(max_workers=4, thread_name_prefix="grape")
+    try:
         # Two independent roots, started in parallel.
         f_model = ex.submit(_load_model, model_name, pretrained, quiet, cache)
         f_cache_ctx = ex.submit(
@@ -1405,7 +1407,18 @@ def _run_pipeline(
                 cache, quiet, verbose,
             ),
         )
+        # _score_all asks for the query only after encoding every new
+        # image, so watch f_query too: a failed keyword encode ends the
+        # run now, not after the whole library is encoded.
+        watched: list[Future[Any]] = [f_query, f_score]
+        wait(watched, return_when=FIRST_EXCEPTION)
+        if f_query.done():
+            f_query.result()  # raises its error, if any
         score_result_value = f_score.result()
+    finally:
+        # After a failure, don't wait for the remaining work; run()
+        # exits without joining the threads.
+        ex.shutdown(wait=False, cancel_futures=True)
 
     # Post-processing and output run on the main thread (pywebview
     # requires it, and stdout is cleaner without thread interleaving).
@@ -1581,11 +1594,18 @@ def run() -> None:
 
     Tearing down torch and open_clip takes ~1s after a run that loaded the
     model (~20ms on a cached run), and nothing left needs it. os._exit
-    skips buffered-output flushing too, so flush first.
+    skips buffered-output flushing too, so flush first. An error exit
+    goes this way too, so it doesn't wait for unfinished pipeline work.
     """
-    main()
+    status = 0
+    try:
+        main()
+    except SystemExit as e:
+        if not isinstance(e.code, int):
+            raise
+        status = e.code
     sys.stdout.flush()
     sys.stderr.flush()
-    os._exit(0)
+    os._exit(status)
 
 

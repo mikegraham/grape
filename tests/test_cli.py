@@ -1318,7 +1318,6 @@ def test_scan_files_includes_cache_metadata(tmp_path):
     from grape.cache import stat_key_from_stat
     assert item.file_stat == stat_key_from_stat(os.stat(item.path_key))
     assert done.image_count == 1
-    assert done.error_message is None
 
 
 def test_scan_files_lists_files_without_opening_them(tmp_path, monkeypatch):
@@ -1915,6 +1914,62 @@ def test_like_missing_file_exits_before_any_work(tmp_path, monkeypatch):
     assert code == 1
     assert out == ""
     assert err == f"grape: {missing}: {_no_such_file(missing)}\n"
+
+
+def test_missing_search_path_exits_before_any_work(tmp_path, monkeypatch):
+    """A missing search path fails before the model loads or the scan starts."""
+    import grape.cli as cli_mod
+
+    good = tmp_path / "good.jpg"
+    Image.new("RGB", (2, 2)).save(good, format="JPEG")
+    missing = tmp_path / "missing.jpg"
+
+    def _no_work(*_a, **_kw):
+        raise AssertionError("no work may start for a missing path")
+
+    monkeypatch.setattr(cli_mod, "_load_model", _no_work)
+    monkeypatch.setattr(cli_mod, "_scan_files", _no_work)
+    out, err, code = run_main(
+        ["-q", "--no-cache", "-k", "dog", str(good), str(missing)],
+        monkeypatch,
+    )
+    assert code == 1
+    assert out == ""
+    assert err == f"grape: {missing}: No such file or directory\n"
+
+
+def test_keyword_error_does_not_wait_for_image_encoding(tmp_path, monkeypatch):
+    """A failed keyword encode is reported while images are still encoding."""
+    import threading
+
+    import grape.cli as cli_mod
+
+    image = tmp_path / "a.jpg"
+    Image.new("RGB", (2, 2)).save(image, format="JPEG")
+    _stub_pipeline(monkeypatch)
+
+    def _failing_encode_keywords(*_a):
+        raise GrapeError("keyword encode failed")
+
+    release = threading.Event()
+    scored = threading.Event()
+
+    def _slow_score_all(prepared, model, get_query, *_a):
+        release.wait(timeout=10)
+        scored.set()
+        get_query()
+
+    monkeypatch.setattr(cli_mod, "_encode_keywords", _failing_encode_keywords)
+    monkeypatch.setattr(cli_mod, "_score_all", _slow_score_all)
+    try:
+        _, err, code = run_main(
+            ["-q", "--no-cache", "-k", "dog", str(image)], monkeypatch,
+        )
+        assert not scored.is_set()
+    finally:
+        release.set()
+    assert code == 1
+    assert err == "grape: keyword encode failed\n"
 
 
 # --- end-to-end with real model (slow) ---
