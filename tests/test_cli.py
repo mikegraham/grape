@@ -532,6 +532,30 @@ def test_closed_stdout_pipe_exits_quietly():
     assert proc.wait() == 1
 
 
+def test_stdout_closed_before_final_flush_exits_quietly():
+    """Output still buffered when main() returns, to a reader that has
+    already gone: exit 1 with no traceback."""
+    import subprocess
+    import sys
+
+    code = (
+        "import sys, grape.cli as c;"
+        "c.main = lambda: sys.stdout.write('x\\n');"
+        "c.run()"
+    )
+    read_end, write_end = os.pipe()
+    os.close(read_end)
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-c", code],
+            stdout=write_end, stderr=subprocess.PIPE, text=True,
+        )
+    finally:
+        os.close(write_end)
+    assert proc.stderr == ""
+    assert proc.returncode == 1
+
+
 def test_unexpected_error_exits_without_waiting_for_workers():
     """An unexpected error exits 1 with its traceback at once, not after
     the pipeline's worker threads finish."""

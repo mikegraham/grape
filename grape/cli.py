@@ -1595,13 +1595,17 @@ def run() -> None:
 
     Tearing down torch and open_clip takes ~1s after a run that loaded the
     model (~20ms on a cached run), and nothing left needs it. os._exit
-    skips buffered-output flushing too, so flush first. Every exit goes
-    this way, errors included: a normal exit would wait for the pipeline's
-    worker threads, which may still be encoding the whole library.
+    skips buffered-output flushing too, so flush stdout first. Every
+    exit goes this way, errors included: a normal exit would wait for the
+    pipeline's worker threads, which may still be encoding the library.
     """
     status = 0
     try:
-        main()
+        try:
+            main()
+        finally:
+            # Inside the outer try: the reader may close before this flush.
+            sys.stdout.flush()
     except SystemExit as e:
         # Same statuses as a normal SystemExit exit.
         if e.code is None:
@@ -1612,15 +1616,11 @@ def run() -> None:
             print(e.code, file=sys.stderr)
             status = 1
     except BrokenPipeError:
-        # The reader went away (`grape ... | head`). Point stdout at
-        # devnull so the flush below doesn't fail too.
-        devnull = os.open(os.devnull, os.O_WRONLY)
-        os.dup2(devnull, sys.stdout.fileno())
+        # The reader went away (`grape ... | head`).
         status = 1
     except BaseException:
         traceback.print_exc()
         status = 1
-    sys.stdout.flush()
     sys.stderr.flush()
     os._exit(status)
 
