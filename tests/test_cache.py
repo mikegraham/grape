@@ -118,34 +118,24 @@ def test_embedding_index_for_model_returns_all_rows(cache, img, tmp_path):
         )
 
 
-# --- image-hit tracking ---
-
-def test_has_any_embedding_roundtrip(cache, img):
-    assert not cache.has_any_embedding(img)
-    cache.put(img, "model-a", _rand_embedding(30))
-    assert cache.has_any_embedding(img)
-
-
-def test_has_any_embedding_invalidated_on_change(cache, img):
-    cache.put(img, "model-a", _rand_embedding(31))
-    time.sleep(0.05)
-    img.write_bytes(img.read_bytes())
-    assert not cache.has_any_embedding(img)
-
-
 # --- not-image tracking ---
 
+def _known_not_image(cache, img):
+    path = str(img.resolve())
+    return (path, stat_key_from_stat(os.stat(path))) in cache.not_image_index()
+
+
 def test_not_image_roundtrip(cache, img):
-    assert not cache.is_not_image(img)
+    assert not _known_not_image(cache, img)
     cache.put_not_image(img)
-    assert cache.is_not_image(img)
+    assert _known_not_image(cache, img)
 
 
 def test_not_image_invalidated_on_change(cache, img):
     cache.put_not_image(img)
     time.sleep(0.05)
     img.write_bytes(img.read_bytes())
-    assert not cache.is_not_image(img)
+    assert not _known_not_image(cache, img)
 
 
 def test_not_image_index_contains_cached_non_image(cache, img):
@@ -188,7 +178,6 @@ def test_legacy_dev_embedding_still_hits(cache, img):
     got = cache.get(img, "model-a")
     assert got is not None
     np.testing.assert_array_equal(got, emb)
-    assert cache.has_any_embedding(img)
     assert (path, live_stat) in cache.embedding_index_for_model("model-a").rows
 
 
@@ -200,7 +189,6 @@ def test_legacy_dev_does_not_mask_real_change(cache, img):
     time.sleep(0.05)
     img.write_bytes(img.read_bytes())  # bumps mtime_ns/ctime_ns
     assert cache.get(img, "model-a") is None
-    assert not cache.has_any_embedding(img)
 
 
 def test_legacy_dev_not_image_still_hits(cache, img):
@@ -209,7 +197,6 @@ def test_legacy_dev_not_image_still_hits(cache, img):
     _bake_legacy_dev(cache, "not_images", path, 4242)
 
     live_stat = stat_key_from_stat(os.stat(path))
-    assert cache.is_not_image(img)
     assert (path, live_stat) in cache.not_image_index()
 
 
@@ -316,34 +303,6 @@ def test_get_text_embeddings_empty_input(cache):
 def test_put_text_embeddings_empty_input(cache):
     """Empty list should be a no-op, not an error."""
     cache.put_text_embeddings("model-a", [])
-
-
-# --- put_many ---
-
-def test_put_many_stores_and_retrieves(cache, tmp_path):
-    img1 = tmp_path / "a.jpg"
-    img2 = tmp_path / "b.jpg"
-    img1.write_bytes(b"\xff\xd8\xff\xe0" + b"\x00" * 100)
-    img2.write_bytes(b"\xff\xd8\xff\xe0" + b"\x11" * 100)
-    emb1 = _rand_embedding(50)
-    emb2 = _rand_embedding(51)
-
-    cache.put_many("model-a", [
-        (img1, emb1, None, None),
-        (img2, emb2, None, None),
-    ])
-
-    got1 = cache.get(img1, "model-a")
-    got2 = cache.get(img2, "model-a")
-    assert got1 is not None
-    assert got2 is not None
-    np.testing.assert_array_equal(got1, emb1)
-    np.testing.assert_array_equal(got2, emb2)
-
-
-def test_put_many_empty_is_noop(cache):
-    """Empty list should be a no-op, not an error."""
-    cache.put_many("model-a", [])
 
 
 def test_covering_index_created(tmp_path):

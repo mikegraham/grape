@@ -69,8 +69,6 @@ def pick_device() -> str:
         name = getattr(torch, device).get_device_name(0)
         log.debug("device: %s (%s)", device, name)
     return device
-    log.debug("device: cpu (torch %s sees no xpu or cuda)", torch.__version__)
-    return "cpu"
 
 
 # From this many prompts in one call, text encodes faster on the GPU than
@@ -163,20 +161,18 @@ class CLIPModel:
             if self._init_model_fast(open_clip, model_name, pretrained, weights):
                 return
 
+        # Hand open_clip the cached file itself when there is one: its Hub
+        # lookup follows refs/main, which may name a snapshot without it.
         cached = _cached_weight_path(model_name, pretrained)
-        pretrained_ref = cached or pretrained
         if cached is not None:
-            offline_ctx = _temporary_hf_hub_offline()
-        else:
-            offline_ctx = nullcontext()
-        with offline_ctx:
-            self.model, _, self.preprocess = (
-                open_clip.create_model_and_transforms(
-                    model_name,
-                    pretrained=pretrained_ref,
-                    device=self.device,
-                )
+            pretrained = cached
+        self.model, _, self.preprocess = (
+            open_clip.create_model_and_transforms(
+                model_name,
+                pretrained=pretrained,
+                device=self.device,
             )
+        )
 
     def _init_model_fast(
         self,
@@ -525,7 +521,6 @@ class _FastHFTokenizer:
         return torch.tensor([e.ids for e in encodings], dtype=torch.long)
 
 
-# tokenizer.json files, by SHA-256 of their contents, that have an
 def _import_open_clip(*, use_transformers: bool):
     """Import open_clip, keeping the CLI's import stubs the model can do
     without."""
@@ -577,11 +572,6 @@ def _requires_transformers(exc: Exception) -> bool:
 
 
 
-def _has_cached_weights(model_name: str, pretrained: str) -> bool:
-    """Return True if this model has local HF weight files cached."""
-    return _cached_weight_path(model_name, pretrained) is not None
-
-
 def _cached_weight_path(model_name: str, pretrained: str) -> str | None:
     """Return a local cached checkpoint path for this model when available."""
     open_clip = _import_open_clip(use_transformers=False)
@@ -594,22 +584,6 @@ def _cached_weight_path(model_name: str, pretrained: str) -> str | None:
         if cached is not None:
             return cached
     return None
-
-
-@contextmanager
-def _temporary_env(name: str, value: str):
-    """Temporarily set an environment variable."""
-    had_value = name in os.environ
-    previous = os.environ.get(name)
-    os.environ[name] = value
-    try:
-        yield
-    finally:
-        if had_value:
-            assert previous is not None
-            os.environ[name] = previous
-        else:
-            os.environ.pop(name, None)
 
 
 def _load_tokenizer(open_clip: Any, model_name: str) -> Any:
@@ -636,11 +610,6 @@ def _load_tokenizer(open_clip: Any, model_name: str) -> Any:
         tokenizer_mode=text_cfg.get("tokenizer_mode"),
         **text_cfg.get("tokenizer_kwargs", {}),
     )
-
-
-def _temporary_hf_hub_offline():
-    """Temporarily force huggingface_hub into offline mode."""
-    return _temporary_env("HF_HUB_OFFLINE", "1")
 
 
 @contextmanager

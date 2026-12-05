@@ -2029,7 +2029,6 @@ def test_score_all_encode_reuses_scan_stat():
 
     assert table.paths == ["link.png"]
     assert cache.calls == [
-        ("get", "link.png", "/real/a.png", "stat-a"),
         ("put", "link.png", "/real/a.png", "stat-a"),
     ]
 

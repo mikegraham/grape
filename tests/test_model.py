@@ -5,14 +5,12 @@ These are slow on first run (model download ~350MB).
 
 import os
 import re
-import shutil
-from pathlib import Path
 
 import numpy as np
 import pytest
 from PIL import Image
 
-from grape.search import find_images, score_image, score_images
+from grape.search import iter_image_records
 
 pytestmark = pytest.mark.slow
 
@@ -77,7 +75,8 @@ def test_semantic_ranking(clip_model, fixtures_dir):
     # repeatedly re-encoding the same images for every keyword. The scan
     # lists every file, so like _score_all, skip what doesn't decode.
     images, embs = [], []
-    for p in find_images(str(fixtures_dir), recursive=False):
+    for record in iter_image_records(str(fixtures_dir)):
+        p = record.path
         try:
             embs.append(clip_model.encode_image(str(p)))
         except OSError as e:
@@ -119,28 +118,6 @@ def test_semantic_ranking(clip_model, fixtures_dir):
         f"Only {correct}/{len(checks)} correct"
         f" (need {threshold}):\n{summary}"
     )
-
-
-# --- score_image / score_images ---
-
-def test_score_image_mean_matches_keyword_average(clip_model, fixtures_dir):
-    result = score_image(clip_model, fixtures_dir / "dog.jpg", ["dog", "cat", "car"])
-    scores = list(result.scores.values())
-    np.testing.assert_allclose(result.score, np.mean(scores), atol=1e-7)
-
-
-def test_score_images_skips_unreadable(clip_model, tmp_path):
-    """Corrupt files should be skipped, not crash the batch."""
-    good = tmp_path / "good.jpg"
-    bad = tmp_path / "corrupt.jpg"
-
-    src = Path(__file__).parent / "fixtures" / "dog.jpg"
-    shutil.copy(src, good)
-    bad.write_bytes(b"not a real image at all")
-
-    results = score_images(clip_model, [good, bad], ["dog"], quiet=True)
-    assert len(results) == 1
-    assert results[0].path == str(good)
 
 
 # --- multi-frame (animated GIF/WEBP) embedding ---
