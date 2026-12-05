@@ -182,6 +182,12 @@ def _os_reason(e: OSError) -> str:
 # ---------------------------------------------------------------------------
 
 
+# Up to this many prompts, encoding them in NumPy beats loading torch
+# (~0.5-1 s per prompt in NumPy against ~6 s to load torch and the model;
+# measured with the default model, SigLIP2-L).
+FAST_TEXT_MAX_PROMPTS = 8
+
+
 class _LazyModel:
     """Deferred model loader: imports torch/open_clip only on first use.
 
@@ -236,7 +242,8 @@ class _LazyModel:
     def encode_texts(self, texts: list[str]) -> NDArray[np.float32]:
         # Without torch if the model isn't loaded: a search for a new
         # keyword over an indexed library then never imports it.
-        if self._model is None and self._cache is not None:
+        few = len(texts) <= FAST_TEXT_MAX_PROMPTS
+        if few and self._model is None and self._cache is not None:
             model_id = self._cache.get_model_id(self._model_name, self._pretrained)
             if model_id is not None:
                 from grape.textfast import text_encoder

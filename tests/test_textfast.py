@@ -114,3 +114,25 @@ def test_cli_encodes_keywords_without_importing_torch(tmp_path):
 def test_no_encoder_without_a_cached_checkpoint(model_id):
     """No commit in the id, or no such snapshot: torch it is."""
     assert textfast.text_encoder("ViT-B-32-SigLIP2-256", model_id) is None
+
+
+def test_many_prompts_go_to_torch(monkeypatch):
+    """Past FAST_TEXT_MAX_PROMPTS, loading torch is faster than NumPy."""
+    import grape.cli as cli
+
+    def no_text_encoder(model_name, model_id):
+        raise AssertionError("NumPy path used for too many prompts")
+
+    class Model:
+        def encode_texts(self, texts):
+            return np.zeros((len(texts), 4), dtype=np.float32)
+
+    class Cache:
+        def get_model_id(self, model_name, pretrained):
+            return "org/tiny@abc"
+
+    monkeypatch.setattr(textfast, "text_encoder", no_text_encoder)
+    lazy = cli._LazyModel("tiny", "test", quiet=True, cache=Cache())
+    monkeypatch.setattr(lazy, "_ensure_loaded", lambda: Model())
+    texts = ["dog"] * (cli.FAST_TEXT_MAX_PROMPTS + 1)
+    assert lazy.encode_texts(texts).shape == (len(texts), 4)
