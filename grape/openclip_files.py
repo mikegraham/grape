@@ -12,6 +12,8 @@ import html
 import importlib.util
 import json
 import logging
+import os
+import re
 import string
 import sys
 from pathlib import Path
@@ -82,13 +84,25 @@ def sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
+def cached_sha256(path: Path) -> str:
+    """SHA-256 of a file in the Hugging Face cache, without reading it if
+    its snapshot link names it: HF stores an LFS file as a blob named by
+    its SHA-256. (The link's own target, not realpath: a shared store may
+    relink the blob under another name.)"""
+    if path.is_symlink():
+        name = os.path.basename(os.readlink(path))
+        if re.fullmatch("[0-9a-f]{64}", name):
+            return name
+    return sha256(path)
+
+
 def sentencepiece_equivalent(tokenizer_json: Path) -> Path | None:
     """A verified SentencePiece model equivalent to *tokenizer_json*, or None.
 
     Downloaded once (4 MB) into the Hugging Face cache; offline, the
     tokenizer.json is used instead.
     """
-    entry = SENTENCEPIECE_EQUIVALENTS.get(sha256(tokenizer_json))
+    entry = SENTENCEPIECE_EQUIVALENTS.get(cached_sha256(tokenizer_json))
     if entry is None:
         return None
     repo, filename, expected = entry
@@ -100,7 +114,7 @@ def sentencepiece_equivalent(tokenizer_json: Path) -> Path | None:
         except OSError as exc:
             log.debug("no %s from %s (%s); using tokenizer.json", filename, repo, exc)
             return None
-    if sha256(Path(path)) != expected:
+    if cached_sha256(Path(path)) != expected:
         log.debug("%s from %s has changed; using tokenizer.json", filename, repo)
         return None
     return Path(path)

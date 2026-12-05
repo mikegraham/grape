@@ -166,3 +166,23 @@ def test_default_context_length_is_open_clips():
     from grape.openclip_files import DEFAULT_CONTEXT_LENGTH
 
     assert DEFAULT_CONTEXT_LENGTH == open_clip.tokenizer.DEFAULT_CONTEXT_LENGTH
+
+
+def test_cached_sha256_reads_the_blob_name(tmp_path):
+    """A snapshot link to a blob named by a SHA-256 gives that name; any
+    other file is hashed."""
+    import hashlib
+
+    from grape.openclip_files import cached_sha256
+
+    data = b"tokenizer"
+    digest = hashlib.sha256(data).hexdigest()
+    (tmp_path / "blobs").mkdir()
+    (tmp_path / "blobs" / ("0" * 64)).write_bytes(data)  # name is trusted
+    (tmp_path / "blobs" / "store-name").write_bytes(data)
+    (tmp_path / "by-sha").symlink_to(tmp_path / "blobs" / ("0" * 64))
+    (tmp_path / "other").symlink_to(tmp_path / "blobs" / "store-name")
+    (tmp_path / "copy").write_bytes(data)
+    assert cached_sha256(tmp_path / "by-sha") == "0" * 64
+    assert cached_sha256(tmp_path / "other") == digest
+    assert cached_sha256(tmp_path / "copy") == digest
