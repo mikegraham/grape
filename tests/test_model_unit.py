@@ -11,8 +11,6 @@ import pytest
 from grape.model import (
     _cached_weight_path,
     _suppress_open_clip_no_weights_warning,
-    _temporary_env,
-    _temporary_hf_hub_offline,
 )
 
 
@@ -44,27 +42,6 @@ def test_cached_weight_path_finds_cached_file(monkeypatch):
     assert _cached_weight_path("ViT-B-16", "laion2b_s34b_b88k") == (
         "/tmp/cached-model.bin"
     )
-
-
-def test_temporary_env_sets_and_restores_missing_var(monkeypatch):
-    monkeypatch.delenv("GRAPE_TEST_ENV", raising=False)
-    with _temporary_env("GRAPE_TEST_ENV", "new"):
-        assert os.environ["GRAPE_TEST_ENV"] == "new"
-    assert "GRAPE_TEST_ENV" not in os.environ
-
-
-def test_temporary_env_restores_existing_var(monkeypatch):
-    monkeypatch.setenv("GRAPE_TEST_ENV", "old")
-    with _temporary_env("GRAPE_TEST_ENV", "new"):
-        assert os.environ["GRAPE_TEST_ENV"] == "new"
-    assert os.environ["GRAPE_TEST_ENV"] == "old"
-
-
-def test_temporary_hf_hub_offline_sets_and_restores(monkeypatch):
-    monkeypatch.setenv("HF_HUB_OFFLINE", "0")
-    with _temporary_hf_hub_offline():
-        assert os.environ["HF_HUB_OFFLINE"] == "1"
-    assert os.environ["HF_HUB_OFFLINE"] == "0"
 
 
 # --- _suppress_open_clip_no_weights_warning ---
