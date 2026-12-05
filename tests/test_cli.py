@@ -532,6 +532,31 @@ def test_closed_stdout_pipe_exits_quietly():
     assert proc.wait() == 1
 
 
+def test_unexpected_error_exits_without_waiting_for_workers():
+    """An unexpected error exits 1 with its traceback at once, not after
+    the pipeline's worker threads finish."""
+    import subprocess
+    import sys
+
+    code = (
+        "import threading, grape.cli as c\n"
+        "from concurrent.futures import ThreadPoolExecutor\n"
+        "def main():\n"
+        "    ex = ThreadPoolExecutor(1)\n"
+        "    ex.submit(threading.Event().wait)\n"
+        "    ex.shutdown(wait=False)\n"
+        "    raise RuntimeError('boom')\n"
+        "c.main = main\n"
+        "c.run()\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", code], capture_output=True, text=True, timeout=30,
+    )
+    assert proc.returncode == 1
+    assert proc.stderr.startswith("Traceback")
+    assert proc.stderr.endswith("RuntimeError: boom\n")
+
+
 # --- error paths ---
 
 def test_nonexistent_path_errors(monkeypatch):
