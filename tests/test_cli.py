@@ -98,16 +98,13 @@ def test_import_starts_no_blas_threads_and_leaves_env_alone():
     assert out.stdout.split() == ["1", "None"]
 
 
-def test_threshold_prints_deprecation_notice(tmp_path):
-    import subprocess
-    import sys
-
-    out = subprocess.run(
-        [sys.executable, "-m", "grape", "--no-cache", "-t", "0.2",
-         "-k", "dog", str(tmp_path / "missing.jpg")],
-        capture_output=True, text=True,
-    )
-    assert "-t/--threshold is deprecated" in out.stderr
+def test_threshold_prints_deprecation_notice(tmp_path, monkeypatch):
+    image_path = tmp_path / "a.jpg"
+    Image.new("RGB", (1, 1)).save(image_path)
+    _stub_pipeline(monkeypatch)
+    _, err, code = run_main(["-t", "0.2", "-k", "dog", str(image_path)], monkeypatch)
+    assert code == 0
+    assert "-t/--threshold is deprecated" in err
 
 
 # --- parse_keywords ---
