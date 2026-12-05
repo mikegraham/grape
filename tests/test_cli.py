@@ -25,6 +25,7 @@ from grape.cli import (
     _like_records,
     _shell_quote,
     _show_in_webview,
+    _user_cache_dir,  # the real one: conftest patches grape.cli's
     main,
     parse_keywords,
 )
@@ -2209,8 +2210,6 @@ def test_ensemble_prompts_rejects_template_without_exactly_one_slot(
 def test_user_cache_dir_matches_platformdirs(monkeypatch, xdg):
     """The Linux shortcut must give exactly platformdirs' answer."""
     from platformdirs import user_cache_dir
-
-    from grape.cli import _user_cache_dir
 
     if xdg is None:
         monkeypatch.delenv("XDG_CACHE_HOME", raising=False)
