@@ -538,22 +538,20 @@ def test_stdout_closed_before_final_flush_exits_quietly():
     import subprocess
     import sys
 
+    # main() buffers a line, then returns once the reader has gone.
     code = (
         "import sys, grape.cli as c;"
-        "c.main = lambda: sys.stdout.write('x\\n');"
+        "c.main = lambda: (sys.stdout.write('x\\n'), sys.stdin.read());"
         "c.run()"
     )
-    read_end, write_end = os.pipe()
-    os.close(read_end)
-    try:
-        proc = subprocess.run(
-            [sys.executable, "-c", code],
-            stdout=write_end, stderr=subprocess.PIPE, text=True,
-        )
-    finally:
-        os.close(write_end)
-    assert proc.stderr == ""
-    assert proc.returncode == 1
+    proc = subprocess.Popen(
+        [sys.executable, "-c", code], stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    proc.stdout.close()
+    proc.stdin.close()
+    assert proc.stderr.read() == ""
+    assert proc.wait() == 1
 
 
 def test_unexpected_error_exits_without_waiting_for_workers():
