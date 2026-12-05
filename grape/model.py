@@ -34,7 +34,7 @@ import torch
 from numpy.typing import NDArray
 from PIL import Image
 
-from grape.cpus import cpu_threads
+from grape.cpus import cpu_threads, usable_cpus
 from grape.hf_cache import WEIGHT_FILENAMES as _WEIGHT_FILENAMES
 from grape.hf_cache import cached_file_from_repo as _cached_file_from_repo
 from grape.openclip_files import (
@@ -136,9 +136,11 @@ class CLIPModel:
         """fp16 autocast off-CPU: matmuls run on tensor cores (Intel XMX,
         NVIDIA) at ~4x fp32 speed. Scores move by <0.001, well inside the
         noise between models; bf16 drifts ~10x more, so fp16 it is."""
-        if self.device == "cpu":
+        # The device type: "cuda", not "cuda:1"; "cpu" for "cpu:0" too.
+        device_type = torch.device(self.device).type
+        if device_type == "cpu":
             return nullcontext()
-        return torch.autocast(self.device, dtype=torch.float16)
+        return torch.autocast(device_type, dtype=torch.float16)
 
     def _init_model(
         self,
@@ -284,7 +286,7 @@ class CLIPModel:
         """
         if self._decode_pool is None:
             self._decode_pool = ThreadPoolExecutor(
-                max_workers=os.cpu_count() or 4,
+                max_workers=usable_cpus(),
                 thread_name_prefix="grape-decode",
             )
         loaded = list(self._decode_pool.map(self._load_tensor, image_paths))
