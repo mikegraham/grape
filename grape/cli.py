@@ -1523,6 +1523,13 @@ def main() -> None:
     if args.cached_only and args.no_cache:
         parser.error("--cached-only and --no-cache are mutually exclusive")
 
+    # Before opening the cache: a mistyped path shouldn't create or touch it.
+    try:
+        _check_paths(args.path)
+    except GrapeError as e:
+        print(f"grape: {e}", file=sys.stderr)
+        sys.exit(1)
+
     # Open cache before scanning so find_images can skip files
     # already known not to be images.
     cache_cm: AbstractContextManager[EmbeddingCache | None]
@@ -1564,7 +1571,6 @@ def main() -> None:
 
     with cache_cm as cache:
         try:
-            _check_paths(args.path)
             _run_pipeline(
                 score_keywords=score_keywords,
                 keywords=keywords,

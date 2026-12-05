@@ -1979,13 +1979,15 @@ def test_missing_search_path_exits_before_any_work(tmp_path, monkeypatch):
 
     monkeypatch.setattr(cli_mod, "_load_model", _no_work)
     monkeypatch.setattr(cli_mod, "_scan_files", _no_work)
+    cache = tmp_path / "cache.db"
     out, err, code = run_main(
-        ["-q", "--no-cache", "-k", "dog", str(good), str(missing)],
+        ["-q", "--cache", str(cache), "-k", "dog", str(good), str(missing)],
         monkeypatch,
     )
     assert code == 1
     assert out == ""
     assert err == f"grape: {missing}: No such file or directory\n"
+    assert not cache.exists()  # checked before the cache is opened
 
 
 def test_missing_stdin_path_is_skipped(tmp_path, monkeypatch):
