@@ -341,7 +341,7 @@ def _encode_keywords(
             cache.put_text_embeddings(model_id, new_pairs)
 
     # Reassemble per-keyword embeddings: average across templates,
-    # then L2-normalize (same logic as _encode_keyword_embeddings).
+    # then L2-normalize.
     n_templates = len(prompt_templates)
     keyword_embs: list[NDArray[np.float32]] = []
     for kw in score_keywords:
@@ -430,7 +430,7 @@ def _encode_like_images(
             raise GrapeError(f"{p}: {_os_reason(e)}") from e
         if cache is not None:
             # The model is loaded now, so use its real id like
-            # _get_embedding does, not the cheap cached one.
+            # _get_embeddings does, not the cheap cached one.
             cache.put(
                 p, model.model_id(), emb,
                 path_key=record.path_key, file_stat=record.file_stat,
@@ -1532,7 +1532,7 @@ def main() -> None:
     if args.cached_only and args.no_cache:
         parser.error("--cached-only and --no-cache are mutually exclusive")
 
-    # Open cache before scanning so find_images can skip files
+    # Open cache before scanning so iter_image_records can skip files
     # already known not to be images.
     cache_cm: AbstractContextManager[EmbeddingCache | None]
     if not args.no_cache:
