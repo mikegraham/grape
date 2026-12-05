@@ -1531,6 +1531,8 @@ def main() -> None:
         parser.error("at least one of -k/--keywords or --like is required")
     if args.cached_only and args.no_cache:
         parser.error("--cached-only and --no-cache are mutually exclusive")
+    if args.top is not None and args.top < 1:
+        parser.error("-n/--top must be at least 1")
 
     # Open cache before scanning so find_images can skip files
     # already known not to be images.

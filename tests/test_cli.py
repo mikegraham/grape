@@ -2168,6 +2168,16 @@ def test_cached_only_conflicts_with_no_cache(monkeypatch, capsys):
     assert "mutually exclusive" in capsys.readouterr().err
 
 
+@pytest.mark.parametrize("top", ["0", "-3"])
+def test_top_must_be_positive(monkeypatch, capsys, top):
+    from grape.cli import main
+
+    monkeypatch.setattr(sys, "argv", ["grape", "-k", "dog", "-n", top, "."])
+    with pytest.raises(SystemExit):
+        main()
+    assert "-n/--top must be at least 1" in capsys.readouterr().err
+
+
 def test_show_in_webview_returns_selection_reported_by_page(monkeypatch):
     """The page calls js_api.set_selected as clicks change the selection;
     whatever it last reported is returned once the window closes."""
