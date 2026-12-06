@@ -519,12 +519,14 @@ def _scan_files(
     path_args: list[str],
     recursive: bool,
     cache: "EmbeddingCache | None",
+    report: "ScanReport",
 ) -> list[ImageRecord]:
     """List candidate image files from CLI paths, opening none of them.
 
     Every file is a candidate except those the cache records as not
     images; _score_all decodes each new one, and a file that fails to
     decode is skipped and recorded in not_images for the next scan.
+    A bad path is reported, noted in *report*, and skipped.
     """
     not_image_hits = cache.not_image_index() if cache is not None else None
     items: list[ImageRecord] = []
@@ -543,6 +545,7 @@ def _scan_files(
         if os.path.isdir(p):
             if not recursive:
                 print(f"grape: {p}: Is a directory", file=sys.stderr)
+                report.had_error = True
                 continue
             log.debug("scanning %s ...", p)
             items.extend(iter_image_records(
@@ -554,6 +557,7 @@ def _scan_files(
             continue
         # Read from stdin, or removed since _check_paths: skip it.
         print(f"grape: {p}: No such file or directory", file=sys.stderr)
+        report.had_error = True
 
     log.debug("scan_files: %d candidate files", len(items))
     return items
@@ -612,13 +616,16 @@ def _score_all(
     model: _LazyModel,
     get_query: Callable[[], NDArray[np.float32]],
     cache: EmbeddingCache | None,
+    report: "ScanReport",
     quiet: bool,
     verbose: bool,
 ) -> ScoreTable:
     """Compute every scanned image's similarity to each query embedding.
 
     *get_query* is only called once the new images are encoded, so image
-    encoding doesn't wait for the keywords to be encoded.
+    encoding doesn't wait for the keywords to be encoded. Unreadable and
+    broken images are reported (even with -q), noted in *report*, and
+    skipped.
     """
 
     from grape.search import ENCODE_BATCH_SIZE, _encode_and_cache
@@ -661,18 +668,19 @@ def _score_all(
                     if isinstance(img_emb, OSError) and img_emb.errno is not None:
                         # Unreadable (permissions, deleted mid-run): skip it
                         # but don't record it, so a later run tries again.
-                        if not quiet:
-                            tqdm.write(f"grape: {item.path}: {_os_reason(img_emb)}",
-                                       file=sys.stderr)
+                        tqdm.write(f"grape: {item.path}: {_os_reason(img_emb)}",
+                                   file=sys.stderr)
+                        report.had_error = True
                         continue
                     if isinstance(img_emb, (OSError, SyntaxError)):
                         # Files that aren't images at all (videos, sidecars,
                         # documents) are normal in a photo folder: -v only.
                         if isinstance(img_emb, UnidentifiedImageError):
                             log.debug("not an image: %s", item.path)
-                        elif not quiet:
+                        else:
                             tqdm.write(f"  skipping {item.path}: {img_emb}",
                                        file=sys.stderr)
+                            report.had_error = True
                         # Record as not-image so future scans skip this file.
                         if cache is not None:
                             cache.put_not_image(
@@ -827,6 +835,16 @@ def _emit(
 # ---------------------------------------------------------------------------
 # Data types
 # ---------------------------------------------------------------------------
+
+@dataclass
+class ScanReport:
+    """Non-fatal errors seen by the scan and scoring, for the exit status.
+
+    _scan_files writes it, then _score_all, which waits for the scan's
+    result, so the writes never overlap and need no lock.
+    """
+    had_error: bool = False
+
 
 @dataclass
 class ScoreTable:
@@ -1188,6 +1206,7 @@ def _run_pipeline(
     pretrained: str,
     prompt_templates: list[str],
     cache: "EmbeddingCache | None",
+    report: ScanReport,
     cached_only: bool,
     quiet: bool,
     path_args: list[str],
@@ -1215,7 +1234,7 @@ def _run_pipeline(
         f_cache_ctx = ex.submit(
             _resolve_and_index_cache, model_name, pretrained, cache,
         )
-        f_scan = ex.submit(_scan_files, path_args, recursive, cache)
+        f_scan = ex.submit(_scan_files, path_args, recursive, cache, report)
 
         # vstack of cached embeddings; overlaps with model load + encoding.
         f_prepared = ex.submit(
@@ -1252,7 +1271,7 @@ def _run_pipeline(
         f_score = ex.submit(
             lambda: _score_all(
                 f_prepared.result(), f_model.result(), f_query.result,
-                cache, quiet, verbose,
+                cache, report, quiet, verbose,
             ),
         )
         # _score_all asks for the query only after encoding every new
@@ -1430,6 +1449,7 @@ def main() -> None:
                 pretrained=pretrained,
                 prompt_templates=prompt_templates,
                 cache=cache,
+                report=ScanReport(),
                 cached_only=args.cached_only,
                 quiet=args.quiet,
                 path_args=_expand_stdin_paths(args.path),
