@@ -413,7 +413,7 @@ def test_load_frames_rejects_truncated_jpeg(fixtures_dir):
     from grape.model import _load_frames
 
     with pytest.raises(OSError) as info:
-        list(_load_frames(str(fixtures_dir / "truncated.jpg")))
+        list(_load_frames(str(fixtures_dir.parent / "broken" / "truncated.jpg")))
     assert info.value.errno is None
 
 

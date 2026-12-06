@@ -167,8 +167,12 @@ def test_scan_closes_directory_fds(tmp_path):
 def test_scan_lists_broken_and_non_image_fixtures(fixtures_dir):
     """truncated.jpg and not_an_image.mp4 are candidates; encoding finds
     out they aren't images (see test_load_frames_rejects_truncated_jpeg)."""
-    images = _scan(str(fixtures_dir), recursive=False)
-    names = {os.path.basename(p) for p in images}
+    # The broken file has its own folder, so a search over the fixtures
+    # (the README's example) reports no error.
+    names = set()
+    for folder in (fixtures_dir, fixtures_dir.parent / "broken"):
+        images = _scan(str(folder), recursive=False)
+        names.update(os.path.basename(p) for p in images)
     assert {"truncated.jpg", "not_an_image.mp4"} <= names
 
 
