@@ -213,11 +213,11 @@ def _table(paths, sims):
 
 
 def test_scored_images_adjusts_score_and_labels_excludes():
-    from grape.cli import ScanReport, _filter_and_sort, _scored_images
+    from grape.cli import _filter_and_sort, _scored_images
 
     table = _table(["/a/img.jpg"], [[0.9, 0.2]])
     ranking = _filter_and_sort(
-        (table, ScanReport(image_count=1)), ["dog"], ["cat"], [],
+        table, ["dog"], ["cat"], [],
         None, None, True,
     )
     results = _scored_images(ranking, ["dog"], ["cat"], [])
@@ -238,14 +238,14 @@ def test_combined_scores_counts_like_as_include():
 
 
 def test_filter_and_sort_ranks_best_first_ties_in_scan_order():
-    from grape.cli import ScanReport, _filter_and_sort
+    from grape.cli import _filter_and_sort
 
     table = _table(
         ["/low.jpg", "/tie1.jpg", "/high.jpg", "/tie2.jpg"],
         [[0.1], [0.5], [0.9], [0.5]],
     )
     ranking = _filter_and_sort(
-        (table, ScanReport(image_count=4)), ["dog"], [], [], None, None, True,
+        table, ["dog"], [], [], None, None, True,
     )
     assert [table.paths[i] for i in ranking.order] == [
         "/high.jpg", "/tie1.jpg", "/tie2.jpg", "/low.jpg",
@@ -510,6 +510,75 @@ def test_module_entry_point_flushes_before_fast_exit(tmp_path):
     assert out.stdout == f"{_shell_quote(str(image))}\n"
 
 
+def test_closed_stdout_pipe_exits_quietly():
+    """`grape ... | head` exits 1 with no BrokenPipeError traceback."""
+    import subprocess
+    import sys
+
+    code = (
+        "import sys, grape.cli as c;"
+        "c.main = lambda: sys.stdout.write('x\\n' * 1_000_000);"
+        "c.run()"
+    )
+    proc = subprocess.Popen(
+        [sys.executable, "-c", code],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    assert proc.stdout.readline() == "x\n"
+    proc.stdout.close()
+    assert proc.stderr.read() == ""
+    assert proc.wait() == 1
+
+
+# Windows reports this write as EINVAL, not a broken pipe.
+@pytest.mark.skipif(sys.platform == "win32", reason="EINVAL on Windows")
+def test_stdout_closed_before_final_flush_exits_quietly():
+    """Output still buffered when main() returns, to a reader that has
+    already gone: exit 1 with no traceback."""
+    import subprocess
+    import sys
+
+    # main() buffers a line, then returns once the reader has gone.
+    code = (
+        "import sys, grape.cli as c;"
+        "c.main = lambda: (sys.stdout.write('x\\n'), sys.stdin.read());"
+        "c.run()"
+    )
+    proc = subprocess.Popen(
+        [sys.executable, "-c", code], stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    proc.stdout.close()
+    proc.stdin.close()
+    assert proc.stderr.read() == ""
+    assert proc.wait() == 1
+
+
+def test_unexpected_error_exits_without_waiting_for_workers():
+    """An unexpected error exits 1 with its traceback at once, not after
+    the pipeline's worker threads finish."""
+    import subprocess
+    import sys
+
+    code = (
+        "import threading, grape.cli as c\n"
+        "from concurrent.futures import ThreadPoolExecutor\n"
+        "def main():\n"
+        "    ex = ThreadPoolExecutor(1)\n"
+        "    ex.submit(threading.Event().wait)\n"
+        "    ex.shutdown(wait=False)\n"
+        "    raise RuntimeError('boom')\n"
+        "c.main = main\n"
+        "c.run()\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", code], capture_output=True, text=True, timeout=30,
+    )
+    assert proc.returncode == 1
+    assert proc.stderr.startswith("Traceback")
+    assert proc.stderr.endswith("RuntimeError: boom\n")
+
+
 # --- error paths ---
 
 def test_nonexistent_path_errors(monkeypatch):
@@ -553,12 +622,11 @@ def test_cache_bare_filename_is_accepted(tmp_path, monkeypatch):
 
 def _fake_score_table(prepared, sims_row):
     """Score every (uncached) scanned item with the same similarities."""
-    *_, uncached_items, scan_done = prepared
-    table = ScoreTable(
+    *_, uncached_items = prepared
+    return ScoreTable(
         paths=[item.path for item in uncached_items],
         sims=np.array([sims_row] * len(uncached_items), dtype=np.float32),
     )
-    return table, scan_done
 
 
 def _stub_pipeline(monkeypatch, score=0.75):
@@ -582,9 +650,8 @@ def _stub_pipeline(monkeypatch, score=0.75):
     def _fake_resolve_and_index_cache(model_name, pretrained, cache):
         return (None, None)
 
-    def _fake_prepare_cached_embeddings(scan_result, cache_context, cached_only=False):
-        items, scan_done = scan_result
-        return (None, [], [], items, scan_done)
+    def _fake_prepare_cached_embeddings(items, cache_context, cached_only=False):
+        return (None, [], [], items)
 
     def _fake_score_all(prepared, model, get_query, cache, quiet, verbose):
         get_query()  # like the real one: query errors still fail the run
@@ -716,8 +783,8 @@ def test_stdin_and_recursive_share_cache_key_through_symlink(tmp_path):
 
     # The not_images row _score_all writes uses the scan's path_key, so
     # both routes must produce the same key for the same file.
-    via_recursive, _ = _scan_files([str(scan_dir)], True, None)
-    via_stdin, _ = _scan_files([str(scan_dir / "link" / "data.bin")], False, None)
+    via_recursive = _scan_files([str(scan_dir)], True, None)
+    via_stdin = _scan_files([str(scan_dir / "link" / "data.bin")], False, None)
 
     keys = {(r.path_key, r.file_stat) for r in via_recursive + via_stdin}
     assert len(keys) == 1
@@ -1139,7 +1206,6 @@ def test_view_calls_webview_with_html(tmp_path, monkeypatch):
 
 def test_score_all_uses_in_memory_cache_index():
     from grape.cli import (
-        ScanReport,
         _prepare_cached_embeddings,
         _score_all,
     )
@@ -1159,14 +1225,13 @@ def test_score_all_uses_in_memory_cache_index():
         matrix=np.array([[1.0, 0.0]], dtype=np.float32),
     )
     text_emb = np.array([[1.0, 0.0]], dtype=np.float32)
-    scan_result = (items, ScanReport(image_count=1))
     cache_context = ("model-id", cached_index)
 
     prepared = _prepare_cached_embeddings(
-        scan_result, cache_context,
+        items, cache_context,
     )
 
-    table, _done = _score_all(
+    table = _score_all(
         prepared, object(), lambda: text_emb,
         _NoDbCache(), True, False,
     )
@@ -1189,7 +1254,7 @@ def test_reboot_does_not_reencode_cached_images(tmp_path):
     import json
 
     from grape.cache import EmbeddingCache
-    from grape.cli import ScanReport, _prepare_cached_embeddings
+    from grape.cli import _prepare_cached_embeddings
     from grape.search import iter_image_records
 
     scan_dir = tmp_path / "images"
@@ -1217,9 +1282,9 @@ def test_reboot_does_not_reencode_cached_images(tmp_path):
 
     items = list(iter_image_records(str(scan_dir), cache=cache))
     cached_index = cache.embedding_index_for_model("model-a")
-    image_emb, cached_rows, cached_items, uncached_items, _done = (
+    image_emb, cached_rows, cached_items, uncached_items = (
         _prepare_cached_embeddings(
-            (items, ScanReport(image_count=len(items))),
+            items,
             ("model-a", cached_index),
         )
     )
@@ -1239,7 +1304,6 @@ def test_score_all_duplicate_like_paths_keep_separate_scores():
     (path, similarity) tuples, avoiding collisions entirely.
     """
     from grape.cli import (
-        ScanReport,
         _filter_and_sort,
         _prepare_cached_embeddings,
         _score_all,
@@ -1271,19 +1335,18 @@ def test_score_all_duplicate_like_paths_keep_separate_scores():
         ],
         dtype=np.float32,
     )
-    scan_result = (items, ScanReport(image_count=1))
     cache_context = ("model-id", cached_index)
 
     prepared = _prepare_cached_embeddings(
-        scan_result, cache_context,
+        items, cache_context,
     )
 
-    score_result = _score_all(
+    table = _score_all(
         prepared, object(), lambda: query_emb,
         _NoDbCache(), True, False,
     )
     ranking = _filter_and_sort(
-        score_result, text_keywords, [], like_paths, None, None, True,
+        table, text_keywords, [], like_paths, None, None, True,
     )
     results = _scored_images(ranking, text_keywords, [], like_paths)
 
@@ -1307,8 +1370,7 @@ def test_scan_files_includes_cache_metadata(tmp_path):
 
     from grape.cli import _scan_files
 
-    # _scan_files returns its tuple directly now (no dask)
-    items, done = _scan_files(
+    items = _scan_files(
         [str(image_path)], False, None)
 
     assert len(items) == 1
@@ -1321,8 +1383,6 @@ def test_scan_files_includes_cache_metadata(tmp_path):
     # this behavioral (and insensitive to the token's internal format).
     from grape.cache import stat_key_from_stat
     assert item.file_stat == stat_key_from_stat(os.stat(item.path_key))
-    assert done.image_count == 1
-    assert done.error_message is None
 
 
 def test_scan_files_lists_files_without_opening_them(tmp_path, monkeypatch):
@@ -1342,12 +1402,11 @@ def test_scan_files_lists_files_without_opening_them(tmp_path, monkeypatch):
         raise AssertionError("the scan must not open files")
 
     monkeypatch.setattr("PIL.Image.open", _fail_open)
-    items, done = _scan_files([str(scan_dir), str(mp4), str(txt)], True, None)
+    items = _scan_files([str(scan_dir), str(mp4), str(txt)], True, None)
 
     assert [item.path for item in items] == [
         str(scan_dir / "a.jpg"), str(mp4), str(txt),
     ]
-    assert done.image_count == 3
 
 
 # --- _format_query_summary ---
@@ -1417,7 +1476,6 @@ class _PerImageModel:
 def test_score_all_skips_syntax_error():
     """SyntaxError during image encoding is caught and recorded as not-image."""
     from grape.cli import (
-        ScanReport,
         _prepare_cached_embeddings,
         _score_all,
     )
@@ -1448,15 +1506,14 @@ def test_score_all_skips_syntax_error():
         ),
     ]
     text_emb = np.array([[1.0, 0.0]], dtype=np.float32)
-    scan_result = (items, ScanReport(image_count=1))
     cache_context = ("model-id", None)
     tracking = _TrackingCache()
 
     prepared = _prepare_cached_embeddings(
-        scan_result, cache_context,
+        items, cache_context,
     )
 
-    table, _done = _score_all(
+    table = _score_all(
         prepared, _RaisingModel(), lambda: text_emb,
         tracking, True, False,
     )
@@ -1469,7 +1526,6 @@ def test_score_all_skips_syntax_error():
 def test_score_all_skips_oserror_no_errno():
     """OSError with errno=None (PIL format error) is caught; real errors propagate."""
     from grape.cli import (
-        ScanReport,
         _prepare_cached_embeddings,
         _score_all,
     )
@@ -1488,14 +1544,13 @@ def test_score_all_skips_oserror_no_errno():
         ),
     ]
     text_emb = np.array([[1.0, 0.0]], dtype=np.float32)
-    scan_result = (items, ScanReport(image_count=1))
     cache_context = ("model-id", None)
 
     prepared = _prepare_cached_embeddings(
-        scan_result, cache_context,
+        items, cache_context,
     )
 
-    table, _done = _score_all(
+    table = _score_all(
         prepared, _RaisingModel(), lambda: text_emb,
         None, True, False,
     )
@@ -1509,7 +1564,6 @@ def test_score_all_skips_unreadable_file_without_caching(capsys):
     import errno
 
     from grape.cli import (
-        ScanReport,
         _prepare_cached_embeddings,
         _score_all,
     )
@@ -1542,15 +1596,14 @@ def test_score_all_skips_unreadable_file_without_caching(capsys):
         ),
     ]
     text_emb = np.array([[1.0, 0.0]], dtype=np.float32)
-    scan_result = (items, ScanReport(image_count=1))
     cache_context = ("model-id", None)
 
     prepared = _prepare_cached_embeddings(
-        scan_result, cache_context,
+        items, cache_context,
     )
 
     cache = _RecordingCache()
-    table, _ = _score_all(
+    table = _score_all(
         prepared, _RaisingModel(), lambda: text_emb,
         cache, False, False,
     )
@@ -1562,7 +1615,6 @@ def test_score_all_skips_unreadable_file_without_caching(capsys):
 def test_score_all_verbose_prints_uncached_paths(capsys):
     """Verbose mode prints each uncached file's path to stderr."""
     from grape.cli import (
-        ScanReport,
         _prepare_cached_embeddings,
         _score_all,
     )
@@ -1586,11 +1638,10 @@ def test_score_all_verbose_prints_uncached_paths(capsys):
         ),
     ]
     text_emb = np.array([[1.0, 0.0]], dtype=np.float32)
-    scan_result = (items, ScanReport(image_count=2))
     cache_context = ("model-id", None)
 
     prepared = _prepare_cached_embeddings(
-        scan_result, cache_context,
+        items, cache_context,
     )
 
     _score_all(
@@ -1606,7 +1657,6 @@ def test_score_all_verbose_prints_uncached_paths(capsys):
 def test_score_all_non_verbose_omits_uncached_paths(capsys):
     """Without -v, per-file paths are not printed during encoding."""
     from grape.cli import (
-        ScanReport,
         _prepare_cached_embeddings,
         _score_all,
     )
@@ -1625,11 +1675,10 @@ def test_score_all_non_verbose_omits_uncached_paths(capsys):
         ),
     ]
     text_emb = np.array([[1.0, 0.0]], dtype=np.float32)
-    scan_result = (items, ScanReport(image_count=1))
     cache_context = ("model-id", None)
 
     prepared = _prepare_cached_embeddings(
-        scan_result, cache_context,
+        items, cache_context,
     )
 
     _score_all(
@@ -1656,10 +1705,10 @@ def test_scan_files_skips_direct_file_cached_as_not_image(tmp_path):
     cache = EmbeddingCache(tmp_path / "test.db")
     cache.put_not_image(bad)
 
-    items, done = _scan_files(
+    items = _scan_files(
         [str(jpg), str(bad)], False, cache)
 
-    assert done.image_count == 1
+    assert len(items) == 1
     assert items[0].path == str(jpg)
     cache.close()
 
@@ -1686,10 +1735,10 @@ def test_corrupt_cache_prints_message(tmp_path, monkeypatch):
 
 def test_filter_and_sort_threshold(capsys):
     """--threshold filters results below the cutoff."""
-    from grape.cli import ScanReport, _filter_and_sort
+    from grape.cli import _filter_and_sort
     table = _table(["/a.jpg", "/b.jpg", "/c.jpg"], [[0.8], [0.3], [0.5]])
     out = _filter_and_sort(
-        (table, ScanReport(image_count=3)),
+        table,
         ["dog"], [], [], threshold=0.4, top=None, quiet=True,
     )
     assert out.scores == pytest.approx([0.8, 0.5])
@@ -1697,12 +1746,12 @@ def test_filter_and_sort_threshold(capsys):
 
 def test_filter_and_sort_top_n(capsys):
     """--top limits to N highest-scoring results."""
-    from grape.cli import ScanReport, _filter_and_sort
+    from grape.cli import _filter_and_sort
     table = _table(
         [f"/{i}.jpg" for i in range(4)], [[0.3], [0.8], [0.5], [0.7]],
     )
     out = _filter_and_sort(
-        (table, ScanReport(image_count=4)),
+        table,
         ["dog"], [], [], threshold=None, top=2, quiet=True,
     )
     assert out.scores == pytest.approx([0.8, 0.7])
@@ -1710,9 +1759,9 @@ def test_filter_and_sort_top_n(capsys):
 
 def test_filter_and_sort_status_message(capsys):
     """Without quiet, prints image count and query to stderr."""
-    from grape.cli import ScanReport, _filter_and_sort
+    from grape.cli import _filter_and_sort
     _filter_and_sort(
-        (_table(["/a.jpg"], [[0.5]]), ScanReport(image_count=1)),
+        _table(["/a.jpg"], [[0.5]]),
         ["sunset"], [], [], threshold=None, top=None, quiet=False,
     )
     err = capsys.readouterr().err
@@ -1921,6 +1970,80 @@ def test_like_missing_file_exits_before_any_work(tmp_path, monkeypatch):
     assert err == f"grape: {missing}: {_no_such_file(missing)}\n"
 
 
+def test_missing_search_path_exits_before_any_work(tmp_path, monkeypatch):
+    """A missing search path fails before the model loads or the scan starts."""
+    import grape.cli as cli_mod
+
+    good = tmp_path / "good.jpg"
+    Image.new("RGB", (2, 2)).save(good, format="JPEG")
+    missing = tmp_path / "missing.jpg"
+
+    def _no_work(*_a, **_kw):
+        raise AssertionError("no work may start for a missing path")
+
+    monkeypatch.setattr(cli_mod, "_load_model", _no_work)
+    monkeypatch.setattr(cli_mod, "_scan_files", _no_work)
+    cache = tmp_path / "cache.db"
+    out, err, code = run_main(
+        ["-q", "--cache", str(cache), "-k", "dog", str(good), str(missing)],
+        monkeypatch,
+    )
+    assert code == 1
+    assert out == ""
+    assert err == f"grape: {missing}: No such file or directory\n"
+    assert not cache.exists()  # checked before the cache is opened
+
+
+def test_missing_stdin_path_is_skipped(tmp_path, monkeypatch):
+    """A missing path read from stdin is reported by the scan and skipped,
+    not checked up front (that would stat every listed file twice)."""
+    import io
+
+    good = tmp_path / "good.jpg"
+    Image.new("RGB", (2, 2)).save(good, format="JPEG")
+    missing = tmp_path / "missing.jpg"
+    _stub_pipeline(monkeypatch)
+    monkeypatch.setattr("sys.stdin", io.StringIO(f"{missing}\n{good}\n"))
+    out, err, code = run_main(["-q", "-k", "dog", "-"], monkeypatch)
+    assert code == 0
+    assert out == f"{_shell_quote(str(good))}\n"
+    assert err == f"grape: {missing}: No such file or directory\n"
+
+
+def test_keyword_error_does_not_wait_for_image_encoding(tmp_path, monkeypatch):
+    """A failed keyword encode is reported while images are still encoding."""
+    import threading
+
+    import grape.cli as cli_mod
+
+    image = tmp_path / "a.jpg"
+    Image.new("RGB", (2, 2)).save(image, format="JPEG")
+    _stub_pipeline(monkeypatch)
+
+    def _failing_encode_keywords(*_args, **_kwargs):
+        raise GrapeError("keyword encode failed")
+
+    release = threading.Event()
+    scored = threading.Event()
+
+    def _slow_score_all(prepared, model, get_query, *_a):
+        release.wait(timeout=10)
+        scored.set()
+        get_query()
+
+    monkeypatch.setattr(cli_mod, "_encode_keywords", _failing_encode_keywords)
+    monkeypatch.setattr(cli_mod, "_score_all", _slow_score_all)
+    try:
+        _, err, code = run_main(
+            ["-q", "--no-cache", "-k", "dog", str(image)], monkeypatch,
+        )
+        assert not scored.is_set()
+    finally:
+        release.set()
+    assert code == 1
+    assert err == "grape: keyword encode failed\n"
+
+
 # --- end-to-end with real model (slow) ---
 
 FIXTURES = Path(__file__).parent / "fixtures"
@@ -1993,7 +2116,6 @@ def test_e2e_like(monkeypatch):
 def test_score_all_encode_reuses_scan_stat():
     """Cache-miss encode keys the cache by the scan's realpath and stat."""
     from grape.cli import (
-        ScanReport,
         _prepare_cached_embeddings,
         _score_all,
     )
@@ -2020,10 +2142,10 @@ def test_score_all_encode_reuses_scan_stat():
     ]
     text_emb = np.array([[1.0, 0.0]], dtype=np.float32)
     prepared = _prepare_cached_embeddings(
-        (items, ScanReport(image_count=1)), ("test-model", None),
+        items, ("test-model", None),
     )
     cache = _RecordingCache()
-    table, _done = _score_all(prepared, _Model(), lambda: text_emb, cache, True, False)
+    table = _score_all(prepared, _Model(), lambda: text_emb, cache, True, False)
 
     assert table.paths == ["link.png"]
     assert cache.calls == [
@@ -2127,7 +2249,7 @@ def test_sigint_handler_dumps_threads_only_when_verbose(monkeypatch, capfd):
 
 
 def test_prepare_cached_only_drops_uncached_items():
-    from grape.cli import ScanReport, _prepare_cached_embeddings
+    from grape.cli import _prepare_cached_embeddings
 
     items = [
         ImageRecord(path="/tmp/a.jpg", path_key="/tmp/a.jpg", file_stat="sa"),
@@ -2137,19 +2259,18 @@ def test_prepare_cached_only_drops_uncached_items():
         rows={("/tmp/a.jpg", "sa"): 0},
         matrix=np.array([[1.0, 0.0]], dtype=np.float32),
     )
-    scan_result = (items, ScanReport(image_count=2))
     cache_context = ("model-id", cached_index)
 
-    _emb, rows, cached, uncached, _done = _prepare_cached_embeddings(
-        scan_result, cache_context, cached_only=True,
+    _emb, rows, cached, uncached = _prepare_cached_embeddings(
+        items, cache_context, cached_only=True,
     )
     assert [i.path for i in cached] == ["/tmp/a.jpg"]
     assert rows == [0]
     assert uncached == []
 
     # Default keeps them.
-    *_, uncached, _done = _prepare_cached_embeddings(
-        scan_result, cache_context,
+    *_, uncached = _prepare_cached_embeddings(
+        items, cache_context,
     )
     assert [i.path for i in uncached] == ["/tmp/b.jpg"]
 
@@ -2235,7 +2356,7 @@ def test_score_all_mentions_broken_images_but_not_non_images(capsys):
     reported. Both are remembered as not images."""
     from PIL import UnidentifiedImageError
 
-    from grape.cli import ScanReport, _prepare_cached_embeddings, _score_all
+    from grape.cli import _prepare_cached_embeddings, _score_all
 
     class _Model(_PerImageModel):
         def model_id(self):
@@ -2264,7 +2385,7 @@ def test_score_all_mentions_broken_images_but_not_non_images(capsys):
         for p in ("/lib/IMG_1.xmp", "/lib/IMG_2.jpg")
     ]
     prepared = _prepare_cached_embeddings(
-        (items, ScanReport(image_count=2)), ("test-model", None),
+        items, ("test-model", None),
     )
     cache = _Cache()
     _score_all(
@@ -2299,3 +2420,14 @@ def test_stub_imports_hack_keeps_modules_already_imported(monkeypatch):
     sys.modules["transformers"] = real
     grape.cli._stub_imports_HACK()
     assert sys.modules["transformers"] is real
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="no FIFOs on Windows")
+def test_fifo_search_path_says_what_it_is(tmp_path):
+    """A path that exists but isn't a file or folder isn't 'missing'."""
+    import grape.cli as cli_mod
+
+    fifo = tmp_path / "pipe"
+    os.mkfifo(fifo)
+    with pytest.raises(GrapeError, match="Not a regular file or directory"):
+        cli_mod._check_paths([str(fifo)])
