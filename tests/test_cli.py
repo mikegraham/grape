@@ -20,16 +20,15 @@ from grape.cli import (
     _combined_scores,
     _encode_like_images,
     _expand_stdin_paths,
-    _format_html,
     _format_results,
     _like_records,
     _shell_quote,
-    _show_in_webview,
     _user_cache_dir,  # the real one: conftest patches grape.cli's
     main,
     parse_keywords,
 )
 from grape.search import ImageRecord, ScoredImage
+from grape.view import _format_html, _show_in_webview
 
 
 def _no_such_file(path) -> str:
@@ -61,13 +60,13 @@ def run_main(args, monkeypatch):
 
 
 def test_cached_run_imports_stay_light():
-    """A fully cached run needs none of PIL, tqdm or torch."""
+    """A fully cached run needs none of PIL, tqdm, torch or grape.view."""
     import subprocess
     import sys
 
     code = (
         "import sys, grape.cli;"
-        "print([m for m in ('PIL', 'tqdm', 'torch') if m in sys.modules])"
+        "print([m for m in ('PIL', 'tqdm', 'torch', 'grape.view') if m in sys.modules])"
     )
     out = subprocess.run(
         [sys.executable, "-c", code],
@@ -355,7 +354,7 @@ def test_show_in_webview_calls_create_window_and_start(monkeypatch):
             calls.append(("start", kwargs))
 
     fake_webview = FakeWebview()
-    monkeypatch.setattr("grape.cli._get_webview", lambda: fake_webview)
+    monkeypatch.setattr("grape.view.webview", fake_webview)
     assert _show_in_webview("<html>ok</html>") == []
     assert calls[0][0] == "create"
     assert calls[0][1] == ("grape results",)
@@ -471,7 +470,7 @@ def test_view_prints_selected_paths_on_close(tmp_path, monkeypatch, print0):
     _stub_pipeline(monkeypatch)
     other = "it's.jpg"
     selected = [str(image_path), other]
-    monkeypatch.setattr("grape.cli._show_in_webview", lambda _html, **_: selected)
+    monkeypatch.setattr("grape.view._show_in_webview", lambda _html, **_: selected)
     args = ["-q", "--view", "-k", "dog", str(image_path)]
     out, _, code = run_main(args + (["-print0"] if print0 else []), monkeypatch)
     assert code == 0
@@ -1126,7 +1125,7 @@ def test_view_calls_webview_with_html(tmp_path, monkeypatch):
         captured.append(html_doc)
         return []  # nothing selected
 
-    monkeypatch.setattr("grape.cli._show_in_webview", _show)
+    monkeypatch.setattr("grape.view._show_in_webview", _show)
     out, _, code = run_main(["-q", "--view", "-k", "dog", str(image_path)], monkeypatch)
     assert code == 0
     assert out == ""
@@ -2189,7 +2188,7 @@ def test_show_in_webview_returns_selection_reported_by_page(monkeypatch):
             self.api.set_selected(["a.jpg", "b.jpg"])
             self.api.set_selected(["b.jpg"])
 
-    monkeypatch.setattr("grape.cli._get_webview", FakeWebview)
+    monkeypatch.setattr("grape.view.webview", FakeWebview())
     assert _show_in_webview("<html>ok</html>") == ["b.jpg"]
 
 
