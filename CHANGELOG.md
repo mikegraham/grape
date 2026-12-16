@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - `--view`: Ctrl+F finds text (file names) in the page.
+- `--view` shows photos the window can't decode itself, such as HEIC, or AVIF on Ubuntu: grape converts them to JPEG for display.
 
 ### Changed
 - Keywords are matched as written by default, instead of averaged over several prompt templates: as good on photo retrieval in our tests, and a new keyword encodes much faster. Keyword scores change slightly.

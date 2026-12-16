@@ -9,11 +9,14 @@ from __future__ import annotations
 import os
 import sys
 import tempfile
+import threading
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 import webview
 from jinja2 import Template
+from PIL import Image, ImageOps
+from pillow_heif import register_heif_opener
 
 if TYPE_CHECKING:
     from grape.search import ScoredImage
@@ -95,6 +98,32 @@ _HTML_TEMPLATE_TEXT = """
     find.addEventListener("keydown", (e) => {
       if (e.key === "Enter") window.find(find.value, false, e.shiftKey, true);
     });
+
+    // Images the window can't decode (HEIC anywhere, AVIF in Ubuntu's
+    // WebKitGTK): as one nears the viewport, grape writes a JPEG copy and
+    // the page shows that instead.
+    window.addEventListener("pywebviewready", () => {
+      const nearView = new IntersectionObserver((entries) => {
+        for (const entry of entries) {
+          if (!entry.isIntersecting) continue;
+          const img = entry.target;
+          nearView.unobserve(img);
+          const path = img.closest(".result").dataset.path;
+          window.pywebview.api.preview(path).then((url) => { img.src = url; });
+        }
+      }, {rootMargin: "100%"});
+      const convert = (img) => {
+        if (img.dataset.preview) return;  // the copy failed too: give up
+        img.dataset.preview = "1";
+        nearView.observe(img);
+      };
+      document.addEventListener("error", (e) => {
+        if (e.target.tagName === "IMG") convert(e.target);
+      }, true);
+      for (const img of document.images) {
+        if (img.complete && img.naturalWidth === 0) convert(img);
+      }
+    });
   </script>
 </body>
 </html>
@@ -137,27 +166,52 @@ def _format_html(
     return result
 
 
-class _SelectionApi:
+class _PageApi:
     """Exposed to the --view page as ``window.pywebview.api``."""
 
-    def __init__(self) -> None:
+    def __init__(self, preview_dir: Path) -> None:
         self._paths: list[str] = []
+        self._preview_dir = preview_dir
+        self._one_at_a_time = threading.Lock()
 
     def set_selected(self, paths: list[str]) -> None:
         self._paths = list(paths)
+
+    def preview(self, path: str) -> str:
+        """Write a JPEG copy of an image the window couldn't decode;
+        return the copy's URL."""
+        # pywebview runs each call from the page on its own thread. One
+        # decode at a time, so a page full of such images doesn't hold
+        # them all in memory at once.
+        with self._one_at_a_time:
+            register_heif_opener()
+            with (
+                Image.open(path) as image,
+                tempfile.NamedTemporaryFile(
+                    dir=self._preview_dir, suffix=".jpg", delete=False,
+                ) as copy,
+            ):
+                upright = ImageOps.exif_transpose(image).convert("RGB")
+                upright.save(
+                    copy,
+                    format="JPEG",
+                    quality=90,
+                    icc_profile=image.info.get("icc_profile"),
+                )
+        return Path(copy.name).as_uri()
 
 
 def _show_in_webview(html_doc: str, verbose: bool = False) -> list[str]:
     """Display HTML in a native webview window; return the selected paths.
 
     Blocks until the window is closed. The page reports its selection
-    (clicked images) to a _SelectionApi as it changes.
+    (clicked images) to a _PageApi as it changes.
     """
-    api = _SelectionApi()
     # start(debug=True) below would print pywebview's internal debug log;
     # show it only with -v.
     os.environ.setdefault("PYWEBVIEW_LOG", "DEBUG" if verbose else "WARNING")
     with tempfile.TemporaryDirectory(prefix="grape-view-") as tmpdir:
+        api = _PageApi(preview_dir=Path(tmpdir))
         html_path = Path(tmpdir) / "index.html"
         html_path.write_text(html_doc, encoding="utf-8")
         # debug=True is the only way pywebview 6.x enables the right-click
