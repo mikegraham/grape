@@ -6,13 +6,14 @@ Requires playwright and a browser (firefox).
 """
 
 import io
+import threading
 
 import numpy as np
 import pytest
 from PIL import Image
 
 from grape.search import ScoredImage
-from grape.view import SNAP_MAX_RESULTS, _format_html
+from grape.view import SNAP_MAX_RESULTS, _format_html, _PageApi
 
 
 @pytest.fixture(scope="module")
@@ -238,6 +239,62 @@ def test_click_toggles_selection_and_reports_it(tmp_path, browser_page):
     ]
     assert browser_page.locator(".result.selected").count() == 1
     assert browser_page.locator(".result .pick").nth(0).is_checked()
+
+
+def test_image_the_browser_cannot_decode_gets_a_jpeg_copy(tmp_path, browser_page):
+    """No browser decodes HEIC: the page asks grape for a JPEG copy and
+    shows that, upright, while the result keeps the original path."""
+    import pillow_heif
+
+    path = tmp_path / "photo.heic"
+    # 80x40, flagged as rotated a quarter turn: upright it is 40x80.
+    image = Image.new("RGB", (80, 40), (200, 80, 40))
+    exif = Image.Exif()
+    exif[0x0112] = 6
+    pillow_heif.from_pillow(image).save(path, quality=95, exif=exif.tobytes())
+    results = [ScoredImage(path=str(path), scores={"x": 0.5}, score=0.5)]
+    api = _PageApi(preview_dir=str(tmp_path))
+    browser_page.expose_function("preview", api.preview)
+
+    _render(browser_page, _format_html(results, ["x"]), tmp_path)
+    browser_page.evaluate(
+        "window.pywebview = {api: {preview: window.preview}};"
+        " window.dispatchEvent(new CustomEvent('pywebviewready'));"
+    )
+
+    img = browser_page.locator(".result img")
+    browser_page.wait_for_function(
+        "document.querySelector('.result img').naturalWidth > 0"
+    )
+    assert img.evaluate("i => [i.naturalWidth, i.naturalHeight]") == [40, 80]
+    assert img.evaluate("i => i.src").endswith(".jpg")
+    assert browser_page.locator(".result").get_attribute("data-path") == str(path)
+
+
+def test_page_api_holds_only_plain_values(tmp_path):
+    """pywebview resolves the dotted names a page sends with plain getattr,
+    private names included. A Path attribute led to os (Path.parser.os),
+    so page script could have run commands."""
+    api = _PageApi(preview_dir=str(tmp_path))
+
+    lock = type(threading.Lock())
+    for name, value in vars(api).items():
+        assert isinstance(value, (str, bool, list, lock)), name
+
+
+def test_no_jpeg_copy_once_the_window_has_closed(tmp_path):
+    """Copies still queued when the window closes must not be written:
+    the folder is being removed, and a new file in it made that fail."""
+    photo = tmp_path / "photo.jpg"
+    _make_test_image(photo, (255, 0, 0))
+    preview_dir = tmp_path / "previews"
+    preview_dir.mkdir()
+    api = _PageApi(preview_dir=str(preview_dir))
+
+    api._closed = True
+
+    assert api.preview(str(photo)) == ""
+    assert list(preview_dir.iterdir()) == []
 
 
 @pytest.mark.parametrize(

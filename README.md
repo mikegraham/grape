@@ -152,8 +152,3 @@ grape stores what it learns about each photo in
 file changes. It also remembers files that aren't images (videos,
 documents), so later searches skip them. `--cache PATH` uses a different
 file; `--no-cache` turns caching off.
-
-## Known issues
-
-- `--view` can't display HEIC photos: the window's web engine doesn't
-  decode them. Paths, scores and selection still work.
