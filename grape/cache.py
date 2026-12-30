@@ -80,6 +80,22 @@ _INSERT = (
 )
 
 
+def _path_to_db(path: str) -> str | bytes:
+    """SQLite can't hold a non-UTF-8 filename as text: store its bytes."""
+    try:
+        path.encode("utf-8")
+    except UnicodeEncodeError:
+        return os.fsencode(path)
+    return path
+
+
+def _path_from_db(path: str | bytes) -> str:
+    """Undo ``_path_to_db``."""
+    if isinstance(path, bytes):
+        return os.fsdecode(path)
+    return path
+
+
 def _stat_key(path: str) -> str:
     """JSON array of stat fields used for cache invalidation."""
     st = os.stat(path)
@@ -211,7 +227,7 @@ class EmbeddingCache:
             row = self._conn.execute(
                 "SELECT file_stat, embedding FROM embeddings"
                 " WHERE path = ? AND model = ?",
-                (resolved, model_id),
+                (_path_to_db(resolved), model_id),
             ).fetchone()
         if row is None:
             return None
@@ -255,7 +271,7 @@ class EmbeddingCache:
                 if row == capacity:
                     break
                 buf[row * size:(row + 1) * size] = blob
-                rows[(path, _canonical_stat(file_stat))] = row
+                rows[(_path_from_db(path), _canonical_stat(file_stat))] = row
                 row += 1
         return EmbeddingIndex(rows, matrix[:row])
 
@@ -265,7 +281,10 @@ class EmbeddingCache:
             rows = self._conn.execute(
                 "SELECT path, file_stat FROM not_images"
             ).fetchall()
-        return {(path, _canonical_stat(file_stat)) for path, file_stat in rows}
+        return {
+            (_path_from_db(path), _canonical_stat(file_stat))
+            for path, file_stat in rows
+        }
 
     def put(
         self,
@@ -282,7 +301,7 @@ class EmbeddingCache:
         with self._lock:
             self._conn.execute(
                 _INSERT,
-                (resolved, stat_key,
+                (_path_to_db(resolved), stat_key,
                  model_id, embedding.tobytes()),
             )
             if not self._defer_commits:
@@ -302,7 +321,7 @@ class EmbeddingCache:
             self._conn.execute(
                 "INSERT OR REPLACE INTO not_images (path, file_stat)"
                 " VALUES (?, ?)",
-                (resolved, stat_key),
+                (_path_to_db(resolved), stat_key),
             )
             if not self._defer_commits:
                 self._conn.commit()

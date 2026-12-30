@@ -147,6 +147,20 @@ def test_not_image_index_contains_cached_non_image(cache, img):
     assert (str(img.resolve()), stat) in cache.not_image_index()
 
 
+def test_non_utf8_filename_is_cached(cache):
+    # A filename that is not valid UTF-8 reaches Python with lone
+    # surrogates, which SQLite refuses as text: the search crashed.
+    path = "/photos/caf\udcc9.png"
+    emb = _rand_embedding(1)
+    cache.put(path, "model-a", emb, path_key=path, file_stat="stat-a")
+    cache.put_not_image(path, path_key=path, file_stat="stat-a")
+
+    got = cache.get(path, "model-a", path_key=path, file_stat="stat-a")
+    np.testing.assert_array_equal(got, emb)
+    assert (path, "stat-a") in cache.embedding_index_for_model("model-a").rows
+    assert (path, "stat-a") in cache.not_image_index()
+
+
 # --- legacy rows: dev field baked into stored file_stat ---
 #
 # Rows cached before st_dev was pinned to 0 stored the real device number
