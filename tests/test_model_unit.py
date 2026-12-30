@@ -419,12 +419,16 @@ def test_load_frames_rejects_truncated_jpeg(fixtures_dir):
 
 def test_load_frames_decodes_heic(tmp_path):
     """iPhone photos: HEIC decodes through grape's path (pillow-heif)."""
+    import pillow_heif
     from PIL import Image
 
     from grape.model import _load_frames
 
     path = tmp_path / "photo.heic"
-    Image.new("RGB", (64, 48), (200, 80, 40)).save(path, format="HEIF", quality=95)
+    # Written with pillow_heif itself: Pillow can't save HEIF until
+    # _load_frames has registered the plugin.
+    image = Image.new("RGB", (64, 48), (200, 80, 40))
+    pillow_heif.from_pillow(image).save(path, quality=95)
 
     frames = list(_load_frames(str(path)))
 
